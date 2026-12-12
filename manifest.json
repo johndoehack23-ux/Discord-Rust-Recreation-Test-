@@ -1,0 +1,11 @@
+{
+  "name": "Discord Phoenix [Recreation]",
+  "description": "loads faster just like discord phoenix",
+  "authors": [
+    {
+      "name": "N...",
+      "id": "123456789012345678"
+    }
+  ],
+  "main": "index.js"
+}
