@@ -31,6 +31,28 @@
   let lastTapId = null;
   let lastTapTime = 0;
 
+  function triggerTokenLogin(token) {
+    if (!token || isLoggingIn) return;
+    const AuthModule = findByProps("loginToken") || findByProps("setToken");
+    if (!AuthModule) return;
+
+    isLoggingIn = true;
+    try {
+      if (AuthModule.loginToken) {
+        AuthModule.loginToken(token);
+      } else if (AuthModule.setToken) {
+        AuthModule.setToken(token);
+      }
+      showToast("Azure: Token login triggered");
+    } catch (err) {
+      console.error("[Azure Login]", err);
+    } finally {
+      setTimeout(() => {
+        isLoggingIn = false;
+      }, 2500);
+    }
+  }
+
   function AzureSettingsPage() {
     const [, forceUpdate] = React.useReducer((x) => x + 1, 0);
 
@@ -61,6 +83,7 @@
         React.createElement(FormDivider, null),
         toggle("blockTelemetry", "Silent Typing & No Analytics", "Blocks background telemetry and typing packets")
       ),
+
       React.createElement(
         FormSection,
         { title: "Visual & UI Declutter" },
@@ -72,7 +95,62 @@
         React.createElement(FormDivider, null),
         toggle("cleanCodeBlocks", "Clean OLED Code Blocks", "Strips heavy syntax-highlighting overhead on large code blocks")
       ),
-          const handleMessageTap = (channelId, messageId) => {
+      React.createElement(
+        FormSection,
+        { title: "Session & Auto-Login" },
+        toggle("autoLogin", "Auto-Login with Saved Token", "Automatically authenticates using your stored token on startup"),
+        React.createElement(FormDivider, null),
+        React.createElement(FormInput, {
+          title: "Saved Token",
+          placeholder: "Paste token here...",
+          value: storage.savedToken,
+          onChange: (v) => {
+            storage.savedToken = v;
+            forceUpdate();
+          }
+        }),
+        React.createElement(FormDivider, null),
+        React.createElement(FormRow, {
+          label: "Login Now",
+          subLabel: "Manually trigger login with the saved token above",
+          onPress: () => triggerTokenLogin(storage.savedToken)
+        }),
+        React.createElement(FormDivider, null),
+        React.createElement(
+          FormRow,
+          { label: "Status" },
+          React.createElement(FormText, null, storage.azureMode ? "Azure Active" : "Azure Paused")
+        )
+      )
+    );
+  }
+
+  return {
+    settings: AzureSettingsPage,
+
+    onLoad() {
+      if (storage.azureMode && storage.autoLogin && storage.savedToken) {
+        loginInterval = setInterval(() => {
+          const UserStore = findByStoreName("UserStore");
+          if (UserStore?.getCurrentUser?.()) {
+            clearInterval(loginInterval);
+            loginInterval = null;
+            return;
+          }
+          triggerTokenLogin(storage.savedToken);
+        }, 3000);
+      }
+
+      setTimeout(() => {
+        try {
+          const MessageStore = findByStoreName("MessageStore");
+          const UserStore = findByStoreName("UserStore");
+          const MessageActions = findByProps("sendMessage", "deleteMessage");
+          const ReactionActions = findByProps("addReaction", "removeReaction");
+          const TypingActions = findByProps("startTyping", "stopTyping");
+          const Analytics = findByProps("track", "AnalyticEventConfigs");
+
+                  const handleMessageTap = (channelId, messageId) => {
             if (!storage.azureMode || !channelId || !messageId) return false;
             const msg = MessageStore?.getMessage?.(channelId, messageId);
             const me = UserStore?.getCurrentUser?.();
@@ -153,7 +231,7 @@
             );
           }
 
-          if (ReactionActions?.addReaction) {
+                  if (ReactionActions?.addReaction) {
             patches.push(
               instead("addReaction", ReactionActions, (args, orig) => {
                 const channelId = args[0];
@@ -212,7 +290,7 @@
             );
           }
 
-          if (MessageActions) {
+          if (MessageActions?.sendMessage) {
             patches.push(
               before("sendMessage", MessageActions, (args) => {
                 if (!storage.azureMode || !storage.fastActions) return;
@@ -258,4 +336,3 @@
     }
   };
 })();
-              
