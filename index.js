@@ -4,14 +4,15 @@
   const { before, instead } = vendetta.patcher;
   const { storage } = vendetta.plugin;
   const { React, ReactNative, clipboard } = vendetta.metro.common;
-  const { ScrollView } = ReactNative;
+  const { ScrollView, View, Text, TouchableOpacity } = ReactNative;
   const { Forms } = vendetta.ui.components;
-  const { FormSection, FormSwitchRow, FormDivider, FormInput } = Forms;
+  const { FormSection, FormSwitchRow, FormDivider, FormInput, FormRow } = Forms;
 
   const DEFAULTS = {
     azureMode: true,
     autoLogin: false,
     savedToken: "",
+    onlineStatus: "online",
     autoOnline: false,
     customStatus: "",
     readAllMessages: true,
@@ -29,10 +30,17 @@
     storage[k] ??= v;
   }
 
+  const STATUS_OPTIONS = [
+    { label: "Online", value: "online" },
+    { label: "Idle", value: "idle" },
+    { label: "DND", value: "dnd" }
+  ];
+
   const patches = [];
   let loginInterval = null;
   let readInterval = null;
   let onlineInterval = null;
+  let syncPresenceFn = null;
   let lastTapId = null;
   let lastTapTime = 0;
 
@@ -51,10 +59,12 @@
       emoji_name: null
     };
   }
-    function AzureSettingsPage() {
-    const [, forceUpdate] = React.useReducer((x) => x + 1, 0);
 
-    const toggle = (key, label, subLabel) =>
+   function AzureSettingsPage() {
+    const [, forceUpdate] = React.useReducer((x) => x + 1, 0);
+    const [dropdownOpen, setDropdownOpen] = React.useState(false);
+
+    const toggle = (key, label, subLabel, onToggle) =>
       React.createElement(FormSwitchRow, {
         label,
         subLabel,
@@ -62,8 +72,12 @@
         onValueChange: (v) => {
           storage[key] = v;
           forceUpdate();
+          if (onToggle) onToggle(v);
         }
       });
+
+    const currentStatusLabel =
+      STATUS_OPTIONS.find((opt) => opt.value === storage.onlineStatus)?.label || "Online";
 
     return React.createElement(
       ScrollView,
@@ -81,10 +95,57 @@
           onChange: (v) => {
             storage.savedToken = v.trim();
             forceUpdate();
+            if (storage.autoOnline && syncPresenceFn) syncPresenceFn(true);
           }
         }),
         React.createElement(FormDivider, null),
-        toggle("autoOnline", "Auto-Online", "Keeps your account online 24/7 with your custom status"),
+        React.createElement(FormRow, {
+          label: "Change Online Status",
+          subLabel: `Selected: ${currentStatusLabel} (Tap to ${dropdownOpen ? "close" : "select"})`,
+          onPress: () => setDropdownOpen((prev) => !prev)
+        }),
+        dropdownOpen &&
+          React.createElement(
+            View,
+            { style: { paddingHorizontal: 16, paddingBottom: 8 } },
+            ...STATUS_OPTIONS.map((opt) => {
+              const isSelected = storage.onlineStatus === opt.value;
+              return React.createElement(
+                TouchableOpacity,
+                {
+                  key: opt.value,
+                  onPress: () => {
+                    storage.onlineStatus = opt.value;
+                    setDropdownOpen(false);
+                    forceUpdate();
+                    if (storage.autoOnline && syncPresenceFn) syncPresenceFn(true);
+                  },
+                  style: {
+                    paddingVertical: 10,
+                    paddingHorizontal: 14,
+                    marginVertical: 2,
+                    borderRadius: 8,
+                    backgroundColor: isSelected ? "rgba(88, 101, 242, 0.25)" : "rgba(255, 255, 255, 0.05)"
+                  }
+                },
+                React.createElement(
+                  Text,
+                  {
+                    style: {
+                      color: isSelected ? "#5865F2" : "#FFFFFF",
+                      fontWeight: isSelected ? "700" : "400",
+                      fontSize: 15
+                    }
+                  },
+                  `${isSelected ? "● " : "○ "}${opt.label}`
+                )
+              );
+            })
+          ),
+        React.createElement(FormDivider, null),
+        toggle("autoOnline", "Auto-Online", "Keeps your account online 24/7 with your selected status", (enabled) => {
+          if (enabled && syncPresenceFn) syncPresenceFn(true);
+        }),
         React.createElement(FormDivider, null),
         React.createElement(FormInput, {
           title: "Status",
@@ -93,6 +154,7 @@
           onChange: (v) => {
             storage.customStatus = v;
             forceUpdate();
+            if (storage.autoOnline && syncPresenceFn) syncPresenceFn(false);
           }
         })
       ),
@@ -123,8 +185,9 @@
         toggle("cleanCodeBlocks", "Clean OLED Code Blocks", "Strips heavy syntax-highlighting overhead on large code blocks")
       )
     );
-    }
-              return {
+  }
+
+          return {
     settings: AzureSettingsPage,
 
     onLoad() {
@@ -141,7 +204,8 @@
           const TypingActions = findByProps("startTyping");
           const Analytics = findByProps("track", "AnalyticEventConfigs");
           const AckModule = findByProps("ack", "bulkAck");
-          const UserSettingsUpdater =
+          const ProtoSettings = findByProps("PreloadedUserSettingsActionCreators")?.PreloadedUserSettingsActionCreators;
+          const LegacySettings =
             findByProps("updateRemoteSettings") ||
             findByProps("setStatus", "setCustomStatus");
 
@@ -198,19 +262,40 @@
           markAllAsRead();
           readInterval = setInterval(markAllAsRead, 10000);
 
-          const applyAutoOnline = () => {
+          const applyAutoOnline = (notify = false) => {
             if (!storage.azureMode || !storage.autoOnline) return;
+            const targetStatus = storage.onlineStatus || "online";
             const parsed = parseCustomStatus(storage.customStatus);
 
-            if (UserSettingsUpdater?.updateRemoteSettings) {
-              UserSettingsUpdater.updateRemoteSettings({
-                status: "online",
-                customStatus: parsed
-              });
-            } else {
-              UserSettingsUpdater?.setStatus?.("online");
-              UserSettingsUpdater?.setCustomStatus?.(parsed);
-            }
+            try {
+              if (ProtoSettings?.updateAsync) {
+                ProtoSettings.updateAsync(
+                  "status",
+                  (statusProto) => {
+                    if (statusProto.status) statusProto.status.value = targetStatus;
+                    if (parsed) {
+                      statusProto.customStatus = {
+                        text: parsed.text || "",
+                        emojiName: parsed.emoji_name || "",
+                        emojiId: "0",
+                        expiresAtMs: "0"
+                      };
+                    } else {
+                      statusProto.customStatus = undefined;
+                    }
+                  },
+                  1
+                );
+              } else if (LegacySettings?.updateRemoteSettings) {
+                LegacySettings.updateRemoteSettings({
+                  status: targetStatus,
+                  customStatus: parsed
+                });
+              } else {
+                LegacySettings?.setStatus?.(targetStatus);
+                LegacySettings?.setCustomStatus?.(parsed);
+              }
+            } catch (_) {}
 
             const token = storage.savedToken || AuthStore?.getToken?.();
             if (token) {
@@ -221,16 +306,26 @@
                   "Content-Type": "application/json"
                 },
                 body: JSON.stringify({
-                  status: "online",
+                  status: targetStatus,
                   custom_status: parsed
                 })
-              }).catch(() => {});
+              })
+                .then((res) => {
+                  if (notify && res.ok) {
+                    showToast(`Azure: Status set to ${targetStatus.toUpperCase()}`);
+                  }
+                })
+                .catch(() => {});
+            } else if (notify) {
+              showToast(`Azure: Applied ${targetStatus.toUpperCase()}`);
             }
           };
 
-          applyAutoOnline();
-          onlineInterval = setInterval(applyAutoOnline, 30000);
-                          const handleMessageTap = (channelId, messageId) => {
+          syncPresenceFn = applyAutoOnline;
+          applyAutoOnline(false);
+          onlineInterval = setInterval(() => applyAutoOnline(false), 20000);
+
+                  const handleMessageTap = (channelId, messageId) => {
             if (!storage.azureMode || !channelId || !messageId) return false;
             const msg = MessageStore?.getMessage?.(channelId, messageId);
             const me = UserStore?.getCurrentUser?.();
@@ -338,7 +433,8 @@
               })
             );
           }
-                    const ChatInputProps = findByProps("canShowGiftButton") || findByProps("shouldShowGiftButton");
+
+                  const ChatInputProps = findByProps("canShowGiftButton") || findByProps("shouldShowGiftButton");
           if (ChatInputProps) {
             const giftFn = ChatInputProps.canShowGiftButton ? "canShowGiftButton" : "shouldShowGiftButton";
             patches.push(
@@ -404,6 +500,7 @@
     },
 
     onUnload() {
+      syncPresenceFn = null;
       if (loginInterval) {
         clearInterval(loginInterval);
         loginInterval = null;
@@ -423,3 +520,4 @@
     }
   };
 })();
+
