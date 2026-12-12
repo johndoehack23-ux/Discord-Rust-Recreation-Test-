@@ -7,7 +7,6 @@
   const { Forms } = vendetta.ui.components;
   const { FormSection, FormSwitchRow, FormDivider, FormRow, FormText } = Forms;
 
-  // Default toggle states saved automatically
   storage.phoenixMode ??= true;
   storage.squircleAvatars ??= true;
   storage.fastActions ??= true;
@@ -15,7 +14,6 @@
 
   const patches = [];
 
-  // Custom "Phoenix" Settings Screen inside Discord Settings
   function PhoenixSettingsPage() {
     const [, forceUpdate] = React.useReducer((x) => x + 1, 0);
 
@@ -58,7 +56,7 @@
         React.createElement(FormDivider, null),
         React.createElement(FormSwitchRow, {
           label: "Silent Typing & No Analytics",
-          subLabel: "Blocks background telemetry and typing packets for lower lag",
+          subLabel: "Blocks background telemetry and typing packets",
           value: storage.blockTelemetry,
           onValueChange: (v) => {
             storage.blockTelemetry = v;
@@ -83,21 +81,22 @@
     onLoad() {
       setTimeout(() => {
         try {
+          const Navigation = findByProps("push", "pop", "replace");
+          const SettingsOverview = findByName("SettingsOverviewScreen", false) || findByProps("getSettingListItems");
           const MessageActions = findByProps("sendMessage", "editMessage");
           const ReactionActions = findByProps("addReaction", "removeReaction");
           const TypingActions = findByProps("startTyping");
           const Analytics = findByProps("track", "AnalyticEventConfigs");
           const Avatar = findByName("Avatar", false) || findByProps("Avatar");
 
-          // 1. Register "Phoenix" button directly in Discord Settings menu
-          const settingsUI = vendetta.ui.settings;
-          if (settingsUI?.registerSection) {
+          // 1. Inject "Phoenix" row directly into Discord Settings (like Account Switcher)
+          if (vendetta.ui.settings?.registerSection) {
             patches.push(
-              settingsUI.registerSection({
-                name: "Phoenix",
+              vendetta.ui.settings.registerSection({
+                name: "Revenge",
                 items: [
                   {
-                    key: "PHOENIX_SETTINGS_ROW",
+                    key: "PHOENIX_RECREATION_BTN",
                     title: () => "Phoenix",
                     icon: vendetta.ui.assets.getAssetIDByName("ic_fire_24px") || vendetta.ui.assets.getAssetIDByName("ic_settings_24px"),
                     render: PhoenixSettingsPage
@@ -105,9 +104,25 @@
                 ]
               })
             );
+          } else if (SettingsOverview?.default) {
+            // Fallback for Classic Revenge builds without registerSection
+            patches.push(
+              after("default", SettingsOverview, (_, res) => {
+                const sections = res?.props?.sections;
+                if (!Array.isArray(sections)) return res;
+
+                const revengeSection = sections.find((s) => s?.label === "Revenge" || s?.title === "Revenge");
+                if (revengeSection && Array.isArray(revengeSection.settings)) {
+                  if (!revengeSection.settings.includes("PHOENIX_CUSTOM")) {
+                    revengeSection.settings.push("PHOENIX_CUSTOM");
+                  }
+                }
+                return res;
+              })
+            );
           }
 
-          // 2. Squircle PFPs on main screen
+          // 2. Squircle PFPs
           if (Avatar?.default) {
             patches.push(
               after("default", Avatar, (_, res) => {
@@ -144,7 +159,7 @@
             );
           }
 
-          // 4. Block Typing & Analytics Spam
+          // 4. Block Typing & Analytics
           if (TypingActions?.startTyping) {
             patches.push(
               instead("startTyping", TypingActions, (args, orig) => {
@@ -163,11 +178,11 @@
             );
           }
 
-          showToast("Phoenix Settings Added");
+          showToast("Phoenix Ready!");
         } catch (e) {
           console.error("[Phoenix Recreation]", e);
         }
-      }, 1200);
+      }, 1000);
     },
 
     onUnload() {
