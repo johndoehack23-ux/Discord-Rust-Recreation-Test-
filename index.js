@@ -3,7 +3,7 @@
   const { findByProps, findByStoreName } = vendetta.metro;
   const { before, instead } = vendetta.patcher;
   const { storage } = vendetta.plugin;
-  const { React } = vendetta.metro.common;
+  const { React, ReactNative } = vendetta.metro.common;
   const { Forms } = vendetta.ui.components;
   const { FormSection, FormSwitchRow, FormDivider, FormRow, FormText } = Forms;
 
@@ -32,18 +32,16 @@
           onValueChange: (v) => {
             storage.phoenixMode = v;
             forceUpdate();
-            showToast(v ? "Phoenix Mode Enabled" : "Phoenix Mode Disabled");
           }
         }),
         React.createElement(FormDivider, null),
         React.createElement(FormSwitchRow, {
           label: "Wind Message (Double-Tap Delete)",
-          subLabel: "Double-tap any of your own messages to instantly delete it",
+          subLabel: "Double-tap any of your own messages to delete it",
           value: storage.windMessage,
           onValueChange: (v) => {
             storage.windMessage = v;
             forceUpdate();
-            showToast(v ? "Wind Message ON" : "Wind Message OFF");
           }
         }),
         React.createElement(FormDivider, null),
@@ -89,42 +87,60 @@
           const TypingActions = findByProps("startTyping");
           const Analytics = findByProps("track", "AnalyticEventConfigs");
           const UserStore = findByStoreName("UserStore");
-          const ChatManager =
-            findByProps("handleTapMessage") ||
-            findByProps("onTapMessage") ||
-            findByProps("handlePressMessage");
+          const MessageStore = findByStoreName("MessageStore");
 
-          // 1. Wind Message: Double-tap your own message to delete instantly
-          const tapMethod = ChatManager?.handleTapMessage
-            ? "handleTapMessage"
-            : ChatManager?.onTapMessage
+          // Helper to check double-tap and delete if it's your own message
+          const checkWindDelete = (channelId, messageId) => {
+            if (!storage.phoenixMode || !storage.windMessage) return false;
+            if (!channelId || !messageId) return false;
+
+            const msg = MessageStore?.getMessage?.(channelId, messageId);
+            const currentUser = UserStore?.getCurrentUser?.();
+            if (!msg || !currentUser || msg.author?.id !== currentUser.id) return false;
+
+            const now = Date.now();
+            if (lastTapId === messageId && now - lastTapTime < 400) {
+              lastTapId = null;
+              lastTapTime = 0;
+              MessageActions?.deleteMessage?.(channelId, messageId);
+              return true;
+            }
+
+            lastTapId = messageId;
+            lastTapTime = now;
+            return false;
+          };
+
+          // 1. Hook Android Native Chat Handler (DCDChatManager / MessagesWrapper)
+          const NativeChat =
+            ReactNative?.NativeModules?.DCDChatManager ||
+            findByProps("onTapMessage") ||
+            findByProps("handleTapMessage");
+
+          const tapFn = NativeChat?.onTapMessage
             ? "onTapMessage"
-            : ChatManager?.handlePressMessage
-            ? "handlePressMessage"
+            : NativeChat?.handleTapMessage
+            ? "handleTapMessage"
             : null;
 
-          if (ChatManager && tapMethod && MessageActions?.deleteMessage) {
+          if (NativeChat && tapFn) {
             patches.push(
-              instead(tapMethod, ChatManager, (args, orig) => {
-                if (storage.phoenixMode && storage.windMessage) {
-                  const event = args[0]?.nativeEvent || args[0];
-                  const msg = event?.message || args[0]?.message || args[1];
-                  const currentUser = UserStore?.getCurrentUser?.();
+              before(tapFn, NativeChat, (args) => {
+                const ev = args[0]?.nativeEvent || args[0];
+                const chId = ev?.channelId || ev?.message?.channel_id;
+                const msgId = ev?.messageId || ev?.message?.id;
+                checkWindDelete(chId, msgId);
+              })
+            );
+          }
 
-                  if (msg?.id && msg?.channel_id && currentUser?.id === msg?.author?.id) {
-                    const now = Date.now();
-                    if (lastTapId === msg.id && now - lastTapTime < 350) {
-                      lastTapId = null;
-                      lastTapTime = 0;
-                      MessageActions.deleteMessage(msg.channel_id, msg.id);
-                      showToast("💨 Wind deleted");
-                      return;
-                    }
-                    lastTapId = msg.id;
-                    lastTapTime = now;
-                  }
-                }
-                return orig(...args);
+          // Fallback hook for React-rendered message rows
+          const RowManager = findByProps("handleTapMessageRow", "handleLongPressMessageRow");
+          if (RowManager?.handleTapMessageRow) {
+            patches.push(
+              before("handleTapMessageRow", RowManager, (args) => {
+                const msg = args[0]?.message || args[0];
+                checkWindDelete(msg?.channel_id, msg?.id);
               })
             );
           }
@@ -167,7 +183,7 @@
             );
           }
 
-          showToast("Phoenix + Wind Message Ready!");
+          showToast("Phoenix Rust [Recreation TEST]");
         } catch (e) {
           console.error("[Phoenix Recreation]", e);
         }
@@ -182,4 +198,4 @@
     }
   };
 })();
-        
+              
