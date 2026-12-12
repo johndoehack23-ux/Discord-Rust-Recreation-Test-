@@ -10,9 +10,10 @@
 
   const DEFAULTS = {
     azureMode: true,
-    autoLogin: false,
+    antiLogout: true,
+    autoLogin: true,
     savedToken: "",
-    onlineStatus: "online",
+    onlineStatus: "dnd",
     autoOnline: false,
     customStatus: "",
     readAllMessages: true,
@@ -32,8 +33,11 @@
     storage[k] ??= v;
   }
 
+  if (storage.onlineStatus !== "idle" && storage.onlineStatus !== "dnd") {
+    storage.onlineStatus = "dnd";
+  }
+
   const STATUS_OPTIONS = [
-    { label: "Online", value: "online" },
     { label: "Idle", value: "idle" },
     { label: "DND", value: "dnd" }
   ];
@@ -43,9 +47,16 @@
   let readInterval = null;
   let onlineInterval = null;
   let syncPresenceFn = null;
+  let forceLoginFn = null;
   let restartScheduled = false;
+  let manualLogoutAllowed = false;
+  let lastLoginAttempt = 0;
   let lastTapId = null;
   let lastTapTime = 0;
+
+  function cleanToken(raw) {
+    return (raw || "").replace(/^"|"$/g, "").replace(/^Bot\s+/i, "").trim();
+  }
 
   function triggerSafeRestart(reason) {
     if (!storage.azureMode || !storage.autoRestartOnError || restartScheduled) return;
@@ -85,7 +96,7 @@
       text: trimmed,
       emoji_name: null
     };
-          }
+  }
     function AzureSettingsPage() {
     const [, forceUpdate] = React.useReducer((x) => x + 1, 0);
     const [dropdownOpen, setDropdownOpen] = React.useState(false);
@@ -103,15 +114,19 @@
       });
 
     const currentStatusLabel =
-      STATUS_OPTIONS.find((opt) => opt.value === storage.onlineStatus)?.label || "Online";
+      STATUS_OPTIONS.find((opt) => opt.value === storage.onlineStatus)?.label || "DND";
 
     return React.createElement(
       ScrollView,
       { style: { flex: 1 }, contentContainerStyle: { paddingBottom: 40 } },
       React.createElement(
         FormSection,
-        { title: "Auto-Login & Presence" },
-        toggle("autoLogin", "Enable Auto-Login", "Automatically logs into your saved token if logged out"),
+        { title: "Session Bypass & Auto-Login" },
+        toggle("antiLogout", "Anti-Logout Guard (Session Bypass)", "Blocks client logouts, token removal & restores token on 4004 drops"),
+        React.createElement(FormDivider, null),
+        toggle("autoLogin", "Enable Auto-Login", "Automatically logs back into your saved token whenever logged out", (enabled) => {
+          if (enabled && forceLoginFn) forceLoginFn(true);
+        }),
         React.createElement(FormDivider, null),
         React.createElement(FormInput, {
           title: "Account Token",
@@ -119,9 +134,16 @@
           value: storage.savedToken,
           secureTextEntry: true,
           onChange: (v) => {
-            storage.savedToken = v.trim();
+            storage.savedToken = cleanToken(v);
             forceUpdate();
-            if (storage.autoOnline && syncPresenceFn) syncPresenceFn(true);
+          }
+        }),
+        React.createElement(FormDivider, null),
+        React.createElement(FormRow, {
+          label: "Force Auto-Login Now",
+          subLabel: storage.savedToken ? "Tap to inject saved token & re-authenticate immediately" : "Paste your token above first",
+          onPress: () => {
+            if (forceLoginFn) forceLoginFn(true);
           }
         }),
         React.createElement(FormDivider, null),
@@ -169,7 +191,7 @@
             })
           ),
         React.createElement(FormDivider, null),
-        toggle("autoOnline", "Auto-Online", "Keeps your account online 24/7 with your selected status", (enabled) => {
+        toggle("autoOnline", "Auto-Online", "Locks your account to Idle or DND 24/7 with your custom status", (enabled) => {
           if (enabled && syncPresenceFn) syncPresenceFn(true);
         }),
         React.createElement(FormDivider, null),
@@ -213,8 +235,8 @@
         toggle("cleanCodeBlocks", "Clean OLED Code Blocks", "Strips heavy syntax-highlighting overhead on large code blocks")
       )
     );
-}
-          return {
+  }
+      return {
     settings: AzureSettingsPage,
 
     onLoad() {
@@ -226,7 +248,12 @@
           const ReadStateStore = findByStoreName("ReadStateStore");
           const ChannelStore = findByStoreName("ChannelStore");
           const FluxDispatcher = findByProps("dispatch", "subscribe");
-          const LoginActions = findByProps("loginToken");
+          const LoginActions =
+            findByProps("loginToken") ||
+            findByProps("loginWithToken") ||
+            findByProps("switchAccountToken");
+          const LogoutActions = findByProps("logout");
+          const TokenManager = findByProps("removeToken", "getToken", "setToken");
           const MessageActions = findByProps("sendMessage", "deleteMessage");
           const ReactionActions = findByProps("addReaction", "removeReaction");
           const TypingActions = findByProps("startTyping");
@@ -236,56 +263,87 @@
           const LegacySettings =
             findByProps("updateRemoteSettings") ||
             findByProps("setStatus", "setCustomStatus");
-          const GatewaySocket =
-            findByStoreName("GatewayConnectionStore")?.getSocket?.() ||
-            findByProps("presenceUpdate", "send");
 
-          if (GatewaySocket?.presenceUpdate) {
+          if (LogoutActions?.logout) {
             patches.push(
-              before("presenceUpdate", GatewaySocket, (args) => {
-                if (!storage.azureMode || !storage.autoOnline) return;
-                const targetStatus = storage.onlineStatus || "online";
-                if (typeof args[0] === "object" && args[0] !== null) {
-                  args[0].status = targetStatus;
-                  args[0].afk = false;
-                  args[0].since = 0;
-                } else {
-                  args[0] = targetStatus;
-                  if (args.length > 1) args[1] = 0;
-                  if (args.length > 3) args[3] = false;
+              instead("logout", LogoutActions, (args, orig) => {
+                if (storage.azureMode && storage.antiLogout && !manualLogoutAllowed) {
+                  showToast("Azure [BETA V0.5]: Blocked forced logout");
+                  return Promise.resolve();
+                }
+                return orig(...args);
+              })
+            );
+          }
+
+          if (TokenManager?.removeToken) {
+            patches.push(
+              instead("removeToken", TokenManager, (args, orig) => {
+                if (storage.azureMode && storage.antiLogout && !manualLogoutAllowed) {
+                  const token = cleanToken(storage.savedToken);
+                  if (token && TokenManager?.setToken) {
+                    TokenManager.setToken(token);
+                  }
+                  return;
+                }
+                return orig(...args);
+              })
+            );
+          }
+
+          if (TokenManager?.setToken) {
+            patches.push(
+              before("setToken", TokenManager, (args) => {
+                if (!storage.azureMode || !storage.antiLogout || manualLogoutAllowed) return;
+                const token = cleanToken(storage.savedToken);
+                if (!args[0] && token) {
+                  args[0] = token;
                 }
               })
             );
           }
 
-          if (GatewaySocket?.send) {
-            patches.push(
-              before("send", GatewaySocket, (args) => {
-                if (!storage.azureMode || !storage.autoOnline) return;
-                if (args[0] === 3 && args[1] && typeof args[1] === "object") {
-                  args[1].status = storage.onlineStatus || "online";
-                  args[1].afk = false;
-                  args[1].since = 0;
-                }
-              })
-            );
-          }
+          const performAutoLogin = (force = false) => {
+            if (!storage.azureMode) return;
+            if (!force && !storage.autoLogin) return;
 
-          const attemptAutoLogin = () => {
-            if (!storage.azureMode || !storage.autoLogin || !storage.savedToken) return;
+            const token = cleanToken(storage.savedToken);
+            if (!token) {
+              if (force) showToast("Azure [BETA V0.5]: No token saved");
+              return;
+            }
+
             const currentUser = UserStore?.getCurrentUser?.();
-            const isAuthenticated = AuthStore?.isAuthenticated?.();
+            const activeToken = AuthStore?.getToken?.() || TokenManager?.getToken?.();
 
-            if (!currentUser && !isAuthenticated && LoginActions?.loginToken) {
-              LoginActions.loginToken(storage.savedToken);
-              showToast("Azure [BETA V0.5]: Auto-logging in...");
-              clearInterval(loginInterval);
-              loginInterval = null;
+            if (!force && currentUser && activeToken === token) return;
+
+            const now = Date.now();
+            if (!force && now - lastLoginAttempt < 5000) return;
+            lastLoginAttempt = now;
+
+            try {
+              if (TokenManager?.setToken) {
+                TokenManager.setToken(token);
+              }
+              if (LoginActions?.loginToken) {
+                LoginActions.loginToken(token);
+              } else if (LoginActions?.loginWithToken) {
+                LoginActions.loginWithToken(token);
+              } else if (LoginActions?.switchAccountToken) {
+                LoginActions.switchAccountToken(token);
+              } else if (FluxDispatcher?.dispatch) {
+                FluxDispatcher.dispatch({ type: "LOGIN_SUCCESS", token });
+              }
+              showToast("Azure [BETA V0.5]: Logging in with saved token...");
+            } catch (err) {
+              console.error("[Azure BETA V0.5] Auto-login error:", err);
             }
           };
 
-          attemptAutoLogin();
-          loginInterval = setInterval(attemptAutoLogin, 2500);
+          forceLoginFn = performAutoLogin;
+          performAutoLogin(false);
+          loginInterval = setInterval(() => performAutoLogin(false), 3000);
 
           const markAllAsRead = () => {
             if (!storage.azureMode || !storage.readAllMessages) return;
@@ -326,7 +384,9 @@
 
           const applyAutoOnline = (notify = false) => {
             if (!storage.azureMode || !storage.autoOnline) return;
-            const targetStatus = storage.onlineStatus || "online";
+            if (!UserStore?.getCurrentUser?.()) return;
+
+            const targetStatus = storage.onlineStatus === "idle" ? "idle" : "dnd";
             const parsed = parseCustomStatus(storage.customStatus);
 
             try {
@@ -357,75 +417,58 @@
                 LegacySettings?.setStatus?.(targetStatus);
                 LegacySettings?.setCustomStatus?.(parsed);
               }
-            } catch (_) {}
-
-            try {
-              const liveSocket =
-                findByStoreName("GatewayConnectionStore")?.getSocket?.() || GatewaySocket;
-              if (liveSocket?.presenceUpdate) {
-                liveSocket.presenceUpdate({
-                  status: targetStatus,
-                  since: 0,
-                  activities: parsed
-                    ? [{ name: "Custom Status", type: 4, state: parsed.text || "", emoji: parsed.emoji_name ? { name: parsed.emoji_name } : null }]
-                    : [],
-                  afk: false
-                });
+              if (notify) {
+                showToast(`Azure [BETA V0.5]: Status set to ${targetStatus.toUpperCase()}`);
               }
             } catch (_) {}
-
-            const token = storage.savedToken || AuthStore?.getToken?.();
-            if (token) {
-              fetch("https://discord.com", {
-                method: "PATCH",
-                headers: {
-                  "Authorization": token,
-                  "Content-Type": "application/json"
-                },
-                body: JSON.stringify({
-                  status: targetStatus,
-                  custom_status: parsed
-                })
-              })
-                .then((res) => {
-                  if (notify && res.ok) {
-                    showToast(`Azure: Status locked to ${targetStatus.toUpperCase()}`);
-                  }
-                })
-                .catch(() => {});
-            } else if (notify) {
-              showToast(`Azure: Locked to ${targetStatus.toUpperCase()}`);
-            }
           };
 
           syncPresenceFn = applyAutoOnline;
           applyAutoOnline(false);
-          onlineInterval = setInterval(() => applyAutoOnline(false), 15000);
-                            if (FluxDispatcher?.dispatch) {
+          onlineInterval = setInterval(() => applyAutoOnline(false), 30000);
+                          if (FluxDispatcher?.dispatch) {
             patches.push(
-              before("dispatch", FluxDispatcher, (args) => {
-                if (!storage.azureMode || !storage.autoRestartOnError) return;
+              instead("dispatch", FluxDispatcher, (args, orig) => {
                 const action = args[0];
-                if (!action || typeof action !== "object") return;
+                if (storage.azureMode && action && typeof action === "object") {
+                  if (
+                    storage.antiLogout &&
+                    !manualLogoutAllowed &&
+                    (action.type === "LOGOUT" ||
+                      action.type === "AUTH_SESSION_INVALIDATED" ||
+                      (action.type === "CONNECTION_CLOSED" && action.code === 4004))
+                  ) {
+                    const token = cleanToken(storage.savedToken);
+                    if (token) {
+                      setTimeout(() => performAutoLogin(true), 400);
+                    }
+                    if (action.type === "LOGOUT" || action.type === "AUTH_SESSION_INVALIDATED") {
+                      return;
+                    }
+                  }
 
-                if (action.type === "MESSAGE_SEND_FAILED") {
-                  const errCode = action.errorCode || action.code || action.status;
-                  if (errCode !== 403 && errCode !== 50007 && errCode !== 50013) {
-                    triggerSafeRestart("Message send failed");
+                  if (storage.autoRestartOnError) {
+                    if (action.type === "MESSAGE_SEND_FAILED") {
+                      const errCode = action.errorCode || action.code || action.status;
+                      if (errCode !== 403 && errCode !== 50007 && errCode !== 50013) {
+                        triggerSafeRestart("Message send failed");
+                      }
+                    }
+
+                    const serialized = JSON.stringify(action);
+                    if (
+                      serialized &&
+                      serialized.includes("Something went wrong") &&
+                      (action.type?.includes("SAFETY") ||
+                        action.type?.includes("STANDING") ||
+                        action.type?.includes("ERROR") ||
+                        action.type?.includes("FAIL"))
+                    ) {
+                      triggerSafeRestart("Account Standing error detected");
+                    }
                   }
                 }
-
-                const serialized = JSON.stringify(action);
-                if (
-                  serialized &&
-                  serialized.includes("Something went wrong") &&
-                  (action.type?.includes("SAFETY") ||
-                    action.type?.includes("STANDING") ||
-                    action.type?.includes("ERROR") ||
-                    action.type?.includes("FAIL"))
-                ) {
-                  triggerSafeRestart("Account Standing error detected");
-                }
+                return orig(...args);
               })
             );
           }
@@ -553,8 +596,8 @@
                 return orig(...args);
               })
             );
-          }
-                    const ChatInputProps = findByProps("canShowGiftButton") || findByProps("shouldShowGiftButton");
+                  }
+                          const ChatInputProps = findByProps("canShowGiftButton") || findByProps("shouldShowGiftButton");
           if (ChatInputProps) {
             const giftFn = ChatInputProps.canShowGiftButton ? "canShowGiftButton" : "shouldShowGiftButton";
             patches.push(
@@ -632,6 +675,7 @@
 
     onUnload() {
       syncPresenceFn = null;
+      forceLoginFn = null;
       if (loginInterval) {
         clearInterval(loginInterval);
         loginInterval = null;
@@ -651,3 +695,4 @@
     }
   };
 })();
+          
