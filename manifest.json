@@ -7,5 +7,6 @@
       "id": "123456789012345678"
     }
   ],
-  "main": "index.js"
+  "main": "index.js",
+  "hash": "3839d0eaffba3560d78429eee2ee48fd84f01e72d2964d7ab301b5beaa6dadbf"
 }
