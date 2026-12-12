@@ -4,7 +4,7 @@
   const { before, after, instead } = vendetta.patcher;
   const { storage } = vendetta.plugin;
   const { React, ReactNative, clipboard } = vendetta.metro.common;
-  const { ScrollView, View, Text, TouchableOpacity } = ReactNative;
+  const { ScrollView, View, Text, TouchableOpacity, Animated, LayoutAnimation, UIManager, Image } = ReactNative;
   const { Forms } = vendetta.ui.components;
   const { FormSection, FormSwitchRow, FormDivider, FormInput, FormRow } = Forms;
 
@@ -13,31 +13,25 @@
     antiLogout: true,
     autoLogin: true,
     savedToken: "",
-    onlineStatus: "dnd",
+    onlineStatus: "online",
     autoOnline: false,
     customStatus: "",
     readAllMessages: true,
     autoRestartOnError: true,
     lastAutoRestart: 0,
+    smoothFaster: true,
     windMessage: true,
     tapToCopy: true,
-    fastActions: true,
-    blockTelemetry: true,
     hideGiftButton: true,
-    hideActiveNow: false,
-    noBurstAnimations: true,
-    cleanCodeBlocks: false
+    hideActiveNow: false
   };
 
   for (const [k, v] of Object.entries(DEFAULTS)) {
     storage[k] ??= v;
   }
 
-  if (storage.onlineStatus !== "idle" && storage.onlineStatus !== "dnd") {
-    storage.onlineStatus = "dnd";
-  }
-
   const STATUS_OPTIONS = [
+    { label: "Online", value: "online" },
     { label: "Idle", value: "idle" },
     { label: "DND", value: "dnd" }
   ];
@@ -45,7 +39,6 @@
   const patches = [];
   let loginInterval = null;
   let readInterval = null;
-  let onlineInterval = null;
   let syncPresenceFn = null;
   let forceLoginFn = null;
   let restartScheduled = false;
@@ -53,6 +46,11 @@
   let lastLoginAttempt = 0;
   let lastTapId = null;
   let lastTapTime = 0;
+
+  let customWs = null;
+  let customHeartbeat = null;
+  let customReconnectTimeout = null;
+  let lastSeq = null;
 
   function cleanToken(raw) {
     return (raw || "").replace(/^"|"$/g, "").replace(/^Bot\s+/i, "").trim();
@@ -114,14 +112,14 @@
       });
 
     const currentStatusLabel =
-      STATUS_OPTIONS.find((opt) => opt.value === storage.onlineStatus)?.label || "DND";
+      STATUS_OPTIONS.find((opt) => opt.value === storage.onlineStatus)?.label || "Online";
 
     return React.createElement(
       ScrollView,
       { style: { flex: 1 }, contentContainerStyle: { paddingBottom: 40 } },
       React.createElement(
         FormSection,
-        { title: "Session Bypass & Auto-Login" },
+        { title: "Session Bypass & 24/7 Presence" },
         toggle("antiLogout", "Anti-Logout Guard (Session Bypass)", "Blocks client logouts, token removal & restores token on 4004 drops"),
         React.createElement(FormDivider, null),
         toggle("autoLogin", "Enable Auto-Login", "Automatically logs back into your saved token whenever logged out", (enabled) => {
@@ -136,6 +134,7 @@
           onChange: (v) => {
             storage.savedToken = cleanToken(v);
             forceUpdate();
+            if (storage.autoOnline && syncPresenceFn) syncPresenceFn(true);
           }
         }),
         React.createElement(FormDivider, null),
@@ -191,8 +190,8 @@
             })
           ),
         React.createElement(FormDivider, null),
-        toggle("autoOnline", "Auto-Online", "Locks your account to Idle or DND 24/7 with your custom status", (enabled) => {
-          if (enabled && syncPresenceFn) syncPresenceFn(true);
+        toggle("autoOnline", "Auto-Online (24/7 Gateway)", "Runs a dedicated WebSocket session to keep you Online/Idle/DND 24/7", (enabled) => {
+          if (syncPresenceFn) syncPresenceFn(true, enabled);
         }),
         React.createElement(FormDivider, null),
         React.createElement(FormInput, {
@@ -206,10 +205,12 @@
           }
         })
       ),
-      React.createElement(
+              React.createElement(
         FormSection,
-        { title: "Azure Core & Gestures" },
+        { title: "Performance & Core" },
         toggle("azureMode", "Azure Core Mode", "Master toggle for all Azure features"),
+        React.createElement(FormDivider, null),
+        toggle("smoothFaster", "Smooth Faster", "Makes it more Optimized + Faster"),
         React.createElement(FormDivider, null),
         toggle("readAllMessages", "Read All Messages", "Marks all DM and server messages as read every 10 seconds"),
         React.createElement(FormDivider, null),
@@ -217,26 +218,18 @@
         React.createElement(FormDivider, null),
         toggle("windMessage", "Wind Message (Instant Double-Tap Delete)", "Zero-delay double-tap on your own messages to delete instantly"),
         React.createElement(FormDivider, null),
-        toggle("tapToCopy", "Quick-Copy Message Content (1-Tap)", "Tap once on other users' messages to copy text to clipboard"),
-        React.createElement(FormDivider, null),
-        toggle("fastActions", "Fast Send, Edit & Reactions", "Skips extra send overhead and reaction delays"),
-        React.createElement(FormDivider, null),
-        toggle("blockTelemetry", "Silent Typing & No Analytics", "Blocks background telemetry and typing packets")
+        toggle("tapToCopy", "Quick-Copy Message Content (1-Tap)", "Tap once on other users' messages to copy text to clipboard")
       ),
       React.createElement(
         FormSection,
         { title: "Visual & UI Declutter" },
         toggle("hideGiftButton", "Hide Nitro Gift & Boost Buttons", "Removes the Gift box icon next to the chat bar"),
         React.createElement(FormDivider, null),
-        toggle("hideActiveNow", "Hide Active Now / Friend Activity", "Removes top activity cards in your DMs list"),
-        React.createElement(FormDivider, null),
-        toggle("noBurstAnimations", "No Super-Reaction / Burst Effects", "Disables laggy screen-shake and burst emoji animations"),
-        React.createElement(FormDivider, null),
-        toggle("cleanCodeBlocks", "Clean OLED Code Blocks", "Strips heavy syntax-highlighting overhead on large code blocks")
+        toggle("hideActiveNow", "Hide Active Now / Friend Activity", "Removes top activity cards in your DMs list")
       )
     );
-  }
-      return {
+    }
+    return {
     settings: AzureSettingsPage,
 
     onLoad() {
@@ -259,12 +252,164 @@
           const TypingActions = findByProps("startTyping");
           const Analytics = findByProps("track", "AnalyticEventConfigs");
           const AckModule = findByProps("ack", "bulkAck");
-          const ProtoSettings = findByProps("PreloadedUserSettingsActionCreators")?.PreloadedUserSettingsActionCreators;
-          const LegacySettings =
-            findByProps("updateRemoteSettings") ||
-            findByProps("setStatus", "setCustomStatus");
 
-          if (LogoutActions?.logout) {
+          const stopGatewaySocket = () => {
+            if (customReconnectTimeout) {
+              clearTimeout(customReconnectTimeout);
+              customReconnectTimeout = null;
+            }
+            if (customHeartbeat) {
+              clearInterval(customHeartbeat);
+              customHeartbeat = null;
+            }
+            if (customWs) {
+              try {
+                customWs.onclose = null;
+                customWs.close();
+              } catch (_) {}
+              customWs = null;
+            }
+            lastSeq = null;
+          };
+
+          const buildPresencePayload = () => {
+            const targetStatus = storage.onlineStatus || "online";
+            const parsed = parseCustomStatus(storage.customStatus);
+            const activities = [];
+            if (parsed && (parsed.text || parsed.emoji_name)) {
+              activities.push({
+                name: "Custom Status",
+                type: 4,
+                state: parsed.text || "",
+                emoji: parsed.emoji_name ? { name: parsed.emoji_name } : null
+              });
+            }
+            return {
+              status: targetStatus,
+              since: 0,
+              activities,
+              afk: false
+            };
+          };
+
+          const sendGatewayPresence = () => {
+            if (customWs && customWs.readyState === 1) {
+              try {
+                customWs.send(
+                  JSON.stringify({
+                    op: 3,
+                    d: buildPresencePayload()
+                  })
+                );
+              } catch (_) {}
+            }
+          };
+
+          const startGatewaySocket = (notify = false) => {
+            if (!storage.azureMode || !storage.autoOnline) {
+              stopGatewaySocket();
+              return;
+            }
+
+            const token = cleanToken(storage.savedToken) || cleanToken(AuthStore?.getToken?.() || TokenManager?.getToken?.());
+            if (!token) {
+              if (notify) showToast("Azure [BETA V0.5]: Paste your token first");
+              return;
+            }
+
+            if (customWs && customWs.readyState === 1) {
+              sendGatewayPresence();
+              if (notify) showToast(`Azure [BETA V0.5]: Status set to ${(storage.onlineStatus || "online").toUpperCase()}`);
+              return;
+            }
+
+            stopGatewaySocket();
+
+            try {
+              const ws = new WebSocket("wss://gateway.discord.gg/?v=9&encoding=json");
+              customWs = ws;
+
+              ws.onmessage = (event) => {
+                try {
+                  const payload = JSON.parse(event.data);
+                  const { op, d, s, t } = payload;
+                  if (s !== null && s !== undefined) lastSeq = s;
+
+                  if (op === 10 && d?.heartbeat_interval) {
+                    if (customHeartbeat) clearInterval(customHeartbeat);
+                    customHeartbeat = setInterval(() => {
+                      if (ws.readyState === 1) {
+                        ws.send(JSON.stringify({ op: 1, d: lastSeq }));
+                        sendGatewayPresence();
+                      }
+                    }, d.heartbeat_interval);
+
+                    ws.send(
+                      JSON.stringify({
+                        op: 2,
+                        d: {
+                          token,
+                          properties: {
+                            $os: "Linux",
+                            $browser: "Discord Android",
+                            $device: "Discord Android"
+                          },
+                          presence: buildPresencePayload(),
+                          compress: false
+                        }
+                      })
+                    );
+                  } else if (op === 1) {
+                    if (ws.readyState === 1) {
+                      ws.send(JSON.stringify({ op: 1, d: lastSeq }));
+                    }
+                  } else if (t === "READY") {
+                    sendGatewayPresence();
+                    if (notify) {
+                      showToast(`Azure [BETA V0.5]: 24/7 ${(storage.onlineStatus || "online").toUpperCase()} active`);
+                    }
+                  }
+                } catch (_) {}
+              };
+
+              ws.onclose = (ev) => {
+                if (customHeartbeat) {
+                  clearInterval(customHeartbeat);
+                  customHeartbeat = null;
+                }
+                customWs = null;
+                if (ev?.code === 4004) {
+                  showToast("Azure [BETA V0.5]: Invalid token for 24/7 Gateway");
+                  return;
+                }
+                if (storage.azureMode && storage.autoOnline) {
+                  customReconnectTimeout = setTimeout(() => startGatewaySocket(false), 5000);
+                }
+              };
+
+              ws.onerror = () => {
+                try {
+                  ws.close();
+                } catch (_) {}
+              };
+            } catch (err) {
+              console.error("[Azure BETA V0.5] Gateway WS error:", err);
+            }
+          };
+
+          syncPresenceFn = (notify = false, enabledState = storage.autoOnline) => {
+            if (!enabledState || !storage.autoOnline) {
+              stopGatewaySocket();
+              if (notify) showToast("Azure [BETA V0.5]: 24/7 Auto-Online stopped");
+            } else {
+              startGatewaySocket(notify);
+            }
+          };
+
+          if (storage.azureMode && storage.autoOnline) {
+            startGatewaySocket(false);
+          }
+                    if (LogoutActions?.logout) {
             patches.push(
               instead("logout", LogoutActions, (args, orig) => {
                 if (storage.azureMode && storage.antiLogout && !manualLogoutAllowed) {
@@ -381,51 +526,104 @@
 
           markAllAsRead();
           readInterval = setInterval(markAllAsRead, 10000);
+                    if (Animated?.timing) {
+            patches.push(
+              before("timing", Animated, (args) => {
+                if (storage.azureMode && storage.smoothFaster && args[1]) {
+                  args[1].duration = 0;
+                  args[1].delay = 0;
+                }
+              })
+            );
+          }
 
-          const applyAutoOnline = (notify = false) => {
-            if (!storage.azureMode || !storage.autoOnline) return;
-            if (!UserStore?.getCurrentUser?.()) return;
+          if (Animated?.spring) {
+            patches.push(
+              instead("spring", Animated, (args, orig) => {
+                if (storage.azureMode && storage.smoothFaster && Animated?.timing) {
+                  return Animated.timing(args[0], {
+                    ...args[1],
+                    duration: 0,
+                    delay: 0
+                  });
+                }
+                return orig(...args);
+              })
+            );
+          }
 
-            const targetStatus = storage.onlineStatus === "idle" ? "idle" : "dnd";
-            const parsed = parseCustomStatus(storage.customStatus);
+          if (Animated?.decay) {
+            patches.push(
+              before("decay", Animated, (args) => {
+                if (storage.azureMode && storage.smoothFaster && args[1]) {
+                  args[1].velocity = 0;
+                }
+              })
+            );
+          }
 
-            try {
-              if (ProtoSettings?.updateAsync) {
-                ProtoSettings.updateAsync(
-                  "status",
-                  (statusProto) => {
-                    if (statusProto.status) statusProto.status.value = targetStatus;
-                    if (parsed) {
-                      statusProto.customStatus = {
-                        text: parsed.text || "",
-                        emojiName: parsed.emoji_name || "",
-                        emojiId: "0",
-                        expiresAtMs: "0"
-                      };
-                    } else {
-                      statusProto.customStatus = undefined;
-                    }
-                  },
-                  1
+          if (LayoutAnimation?.configureNext) {
+            patches.push(
+              instead("configureNext", LayoutAnimation, (args, orig) => {
+                if (storage.azureMode && storage.smoothFaster) return;
+                return orig(...args);
+              })
+            );
+          }
+
+          if (UIManager?.configureNextLayoutAnimation) {
+            patches.push(
+              instead("configureNextLayoutAnimation", UIManager, (args, orig) => {
+                if (storage.azureMode && storage.smoothFaster) return;
+                return orig(...args);
+              })
+            );
+          }
+
+          const ReducedMotion = findByProps("useReducedMotion") || findByProps("isReduceMotionEnabled");
+          if (ReducedMotion) {
+            const rmKey = ReducedMotion.useReducedMotion ? "useReducedMotion" : "isReduceMotionEnabled";
+            patches.push(
+              instead(rmKey, ReducedMotion, (args, orig) => {
+                if (storage.azureMode && storage.smoothFaster) return true;
+                return orig(...args);
+              })
+            );
+          }
+
+          const EmojiAnim = findByProps("canAnimate") || findByProps("shouldAnimateEmoji");
+          if (EmojiAnim) {
+            const animKey = EmojiAnim.canAnimate ? "canAnimate" : "shouldAnimateEmoji";
+            patches.push(
+              instead(animKey, EmojiAnim, (args, orig) => {
+                if (storage.azureMode && storage.smoothFaster) return false;
+                return orig(...args);
+              })
+            );
+          }
+
+          if (Image?.prefetch) {
+            patches.push(
+              instead("prefetch", Image, (args, orig) => {
+                if (storage.azureMode && storage.smoothFaster) return Promise.resolve(true);
+                return orig(...args);
+              })
+            );
+          }
+
+          const MediaCache = findByProps("prefetchMedia") || findByProps("preloadMedia") || findByProps("cacheMedia");
+          if (MediaCache) {
+            for (const fnName of ["prefetchMedia", "preloadMedia", "cacheMedia", "prefetchImage", "prefetchVideo", "prefetchAudio"]) {
+              if (typeof MediaCache[fnName] === "function") {
+                patches.push(
+                  instead(fnName, MediaCache, (args, orig) => {
+                    if (storage.azureMode && storage.smoothFaster) return Promise.resolve();
+                    return orig(...args);
+                  })
                 );
-              } else if (LegacySettings?.updateRemoteSettings) {
-                LegacySettings.updateRemoteSettings({
-                  status: targetStatus,
-                  customStatus: parsed
-                });
-              } else {
-                LegacySettings?.setStatus?.(targetStatus);
-                LegacySettings?.setCustomStatus?.(parsed);
               }
-              if (notify) {
-                showToast(`Azure [BETA V0.5]: Status set to ${targetStatus.toUpperCase()}`);
-              }
-            } catch (_) {}
-          };
-
-          syncPresenceFn = applyAutoOnline;
-          applyAutoOnline(false);
-          onlineInterval = setInterval(() => applyAutoOnline(false), 30000);
+            }
+                      }
                           if (FluxDispatcher?.dispatch) {
             patches.push(
               instead("dispatch", FluxDispatcher, (args, orig) => {
@@ -590,14 +788,14 @@
                   }
                 }
 
-                if (storage.azureMode && (storage.fastActions || storage.noBurstAnimations) && typeof args[3] === "boolean") {
+                if (storage.azureMode && storage.smoothFaster && typeof args[3] === "boolean") {
                   args[3] = false;
                 }
                 return orig(...args);
               })
             );
-                  }
-                          const ChatInputProps = findByProps("canShowGiftButton") || findByProps("shouldShowGiftButton");
+                        }
+                                const ChatInputProps = findByProps("canShowGiftButton") || findByProps("shouldShowGiftButton");
           if (ChatInputProps) {
             const giftFn = ChatInputProps.canShowGiftButton ? "canShowGiftButton" : "shouldShowGiftButton";
             patches.push(
@@ -622,7 +820,7 @@
           if (SyntaxHighlighter?.highlight) {
             patches.push(
               instead("highlight", SyntaxHighlighter, (args, orig) => {
-                if (storage.azureMode && storage.cleanCodeBlocks) return null;
+                if (storage.azureMode && storage.smoothFaster) return null;
                 return orig(...args);
               })
             );
@@ -631,7 +829,7 @@
           if (MessageActions?.sendMessage) {
             patches.push(
               instead("sendMessage", MessageActions, (args, orig) => {
-                if (storage.azureMode && storage.fastActions && args[3]) {
+                if (storage.azureMode && storage.smoothFaster && args[3]) {
                   args[3].tts = false;
                 }
                 const res = orig(...args);
@@ -651,7 +849,7 @@
           if (TypingActions?.startTyping) {
             patches.push(
               instead("startTyping", TypingActions, (args, orig) => {
-                if (storage.azureMode && storage.blockTelemetry) return;
+                if (storage.azureMode && storage.smoothFaster) return;
                 return orig(...args);
               })
             );
@@ -660,7 +858,7 @@
           if (Analytics?.track) {
             patches.push(
               instead("track", Analytics, (args, orig) => {
-                if (storage.azureMode && storage.blockTelemetry) return;
+                if (storage.azureMode && storage.smoothFaster) return;
                 return orig(...args);
               })
             );
@@ -676,6 +874,21 @@
     onUnload() {
       syncPresenceFn = null;
       forceLoginFn = null;
+      if (customReconnectTimeout) {
+        clearTimeout(customReconnectTimeout);
+        customReconnectTimeout = null;
+      }
+      if (customHeartbeat) {
+        clearInterval(customHeartbeat);
+        customHeartbeat = null;
+      }
+      if (customWs) {
+        try {
+          customWs.onclose = null;
+          customWs.close();
+        } catch (_) {}
+        customWs = null;
+      }
       if (loginInterval) {
         clearInterval(loginInterval);
         loginInterval = null;
@@ -684,10 +897,6 @@
         clearInterval(readInterval);
         readInterval = null;
       }
-      if (onlineInterval) {
-        clearInterval(onlineInterval);
-        onlineInterval = null;
-      }
       for (const unpatch of patches) {
         if (typeof unpatch === "function") unpatch();
       }
@@ -695,4 +904,4 @@
     }
   };
 })();
-          
+              
