@@ -1,6 +1,6 @@
 {
-  "name": "Discord Phoenix [Recreation]",
-  "description": "loads faster just like discord phoenix",
+  "name": "Discord Azure [Recreation]",
+  "description": "loads faster with blue-core speed tweaks",
   "authors": [
     {
       "name": "N...",
@@ -8,5 +8,5 @@
     }
   ],
   "main": "index.js",
-  "hash": "e68f58247f868348ceb61f07856258eab577a4a0d73ef020fdc315026f42eee1"
+  "hash": "83533da875631f96ef7016171d5a0d2155aa0234864d836dcd833587b0d30ec7"
 }
