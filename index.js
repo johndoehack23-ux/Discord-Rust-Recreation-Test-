@@ -5,7 +5,7 @@
   const { storage } = vendetta.plugin;
   const { React, ReactNative, clipboard } = vendetta.metro.common;
   const { Forms } = vendetta.ui.components;
-  const { FormSection, FormSwitchRow, FormDivider } = Forms;
+  const { FormSection, FormSwitchRow, FormDivider, FormInput } = Forms;
 
   const DEFAULTS = {
     azureMode: true,
@@ -49,6 +49,23 @@
       null,
       React.createElement(
         FormSection,
+        { title: "Auto-Login" },
+        toggle("autoLogin", "Enable Auto-Login", "Automatically logs into your saved token if logged out"),
+        React.createElement(FormDivider, null),
+        React.createElement(FormInput, {
+          title: "Account Token",
+          placeholder: "Paste Discord token here",
+          value: storage.savedToken,
+          secureTextEntry: true,
+          onChange: (v) => {
+            storage.savedToken = v.trim();
+            forceUpdate();
+          }
+        })
+      ),
+val) {
+        React.createElement(
+        FormSection,
         { title: "Azure Core & Gestures" },
         toggle("azureMode", "Azure Core Mode", "Master toggle for all Azure features"),
         React.createElement(FormDivider, null),
@@ -82,12 +99,29 @@
         try {
           const MessageStore = findByStoreName("MessageStore");
           const UserStore = findByStoreName("UserStore");
+          const AuthStore = findByStoreName("AuthenticationStore");
+          const LoginActions = findByProps("loginToken");
           const MessageActions = findByProps("sendMessage", "deleteMessage");
           const ReactionActions = findByProps("addReaction", "removeReaction");
           const TypingActions = findByProps("startTyping");
           const Analytics = findByProps("track", "AnalyticEventConfigs");
 
-          const handleMessageTap = (channelId, messageId) => {
+          const attemptAutoLogin = () => {
+            if (!storage.azureMode || !storage.autoLogin || !storage.savedToken) return;
+            const currentUser = UserStore?.getCurrentUser?.();
+            const isAuthenticated = AuthStore?.isAuthenticated?.();
+
+            if (!currentUser && !isAuthenticated && LoginActions?.loginToken) {
+              LoginActions.loginToken(storage.savedToken);
+              showToast("Azure: Auto-logging in...");
+              clearInterval(loginInterval);
+              loginInterval = null;
+            }
+          };
+
+          attemptAutoLogin();
+          loginInterval = setInterval(attemptAutoLogin, 2500);
+              const handleMessageTap = (channelId, messageId) => {
             if (!storage.azureMode || !channelId || !messageId) return false;
             const msg = MessageStore?.getMessage?.(channelId, messageId);
             const me = UserStore?.getCurrentUser?.();
@@ -273,3 +307,4 @@
     }
   };
 })();
+                
