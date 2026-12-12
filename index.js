@@ -3,7 +3,7 @@
   const { findByProps, findByStoreName } = vendetta.metro;
   const { before, instead } = vendetta.patcher;
   const { storage } = vendetta.plugin;
-  const { React, ReactNative } = vendetta.metro.common;
+  const { React } = vendetta.metro.common;
   const { Forms } = vendetta.ui.components;
   const { FormSection, FormSwitchRow, FormDivider, FormRow, FormText } = Forms;
 
@@ -13,8 +13,6 @@
   storage.windMessage ??= true;
 
   const patches = [];
-  let lastTapId = null;
-  let lastTapTime = 0;
 
   function PhoenixSettingsPage() {
     const [, forceUpdate] = React.useReducer((x) => x + 1, 0);
@@ -37,7 +35,7 @@
         React.createElement(FormDivider, null),
         React.createElement(FormSwitchRow, {
           label: "Wind Message (Double-Tap Delete)",
-          subLabel: "Double-tap any of your own messages to delete it",
+          subLabel: "Replaces double-tap react on your own messages with instant delete",
           value: storage.windMessage,
           onValueChange: (v) => {
             storage.windMessage = v;
@@ -89,63 +87,71 @@
           const UserStore = findByStoreName("UserStore");
           const MessageStore = findByStoreName("MessageStore");
 
-          // Helper to check double-tap and delete if it's your own message
-          const checkWindDelete = (channelId, messageId) => {
-            if (!storage.phoenixMode || !storage.windMessage) return false;
-            if (!channelId || !messageId) return false;
+          // 1. Intercept Discord's native Double-Tap-to-React handler
+          const DoubleTapModule =
+            findByProps("onDoubleTapMessage") ||
+            findByProps("handleDoubleTapMessage");
 
-            const msg = MessageStore?.getMessage?.(channelId, messageId);
-            const currentUser = UserStore?.getCurrentUser?.();
-            if (!msg || !currentUser || msg.author?.id !== currentUser.id) return false;
-
-            const now = Date.now();
-            if (lastTapId === messageId && now - lastTapTime < 400) {
-              lastTapId = null;
-              lastTapTime = 0;
-              MessageActions?.deleteMessage?.(channelId, messageId);
-              return true;
-            }
-
-            lastTapId = messageId;
-            lastTapTime = now;
-            return false;
-          };
-
-          // 1. Hook Android Native Chat Handler (DCDChatManager / MessagesWrapper)
-          const NativeChat =
-            ReactNative?.NativeModules?.DCDChatManager ||
-            findByProps("onTapMessage") ||
-            findByProps("handleTapMessage");
-
-          const tapFn = NativeChat?.onTapMessage
-            ? "onTapMessage"
-            : NativeChat?.handleTapMessage
-            ? "handleTapMessage"
+          const dtMethod = DoubleTapModule?.onDoubleTapMessage
+            ? "onDoubleTapMessage"
+            : DoubleTapModule?.handleDoubleTapMessage
+            ? "handleDoubleTapMessage"
             : null;
 
-          if (NativeChat && tapFn) {
+          if (DoubleTapModule && dtMethod) {
             patches.push(
-              before(tapFn, NativeChat, (args) => {
-                const ev = args[0]?.nativeEvent || args[0];
-                const chId = ev?.channelId || ev?.message?.channel_id;
-                const msgId = ev?.messageId || ev?.message?.id;
-                checkWindDelete(chId, msgId);
+              instead(dtMethod, DoubleTapModule, (args, orig) => {
+                if (storage.phoenixMode && storage.windMessage) {
+                  const ev = args[0]?.nativeEvent || args[0];
+                  const channelId = ev?.channelId || ev?.message?.channel_id;
+                  const messageId = ev?.messageId || ev?.message?.id;
+
+                  if (channelId && messageId) {
+                    const msg = MessageStore?.getMessage?.(channelId, messageId);
+                    const me = UserStore?.getCurrentUser?.();
+                    if (msg && me && msg.author?.id === me.id) {
+                      MessageActions?.deleteMessage?.(channelId, messageId);
+                      return; // Block the double-tap reaction!
+                    }
+                  }
+                }
+                return orig(...args);
               })
             );
           }
 
-          // Fallback hook for React-rendered message rows
-          const RowManager = findByProps("handleTapMessageRow", "handleLongPressMessageRow");
-          if (RowManager?.handleTapMessageRow) {
+          // 2. Backup Interceptor: Catch double-tap reactions directly inside addReaction
+          if (ReactionActions?.addReaction) {
             patches.push(
-              before("handleTapMessageRow", RowManager, (args) => {
-                const msg = args[0]?.message || args[0];
-                checkWindDelete(msg?.channel_id, msg?.id);
+              instead("addReaction", ReactionActions, (args, orig) => {
+                // args: [channelId, messageId, emoji, burst, options/location]
+                const channelId = args[0];
+                const messageId = args[1];
+                const extra = args[4] || args[3];
+                const isDoubleTap =
+                  extra === "Message Double Tap" ||
+                  extra?.location === "Message Double Tap" ||
+                  (typeof extra === "string" && extra.toLowerCase().includes("double"));
+
+                if (storage.phoenixMode && storage.windMessage && isDoubleTap) {
+                  const msg = MessageStore?.getMessage?.(channelId, messageId);
+                  const me = UserStore?.getCurrentUser?.();
+                  if (msg && me && msg.author?.id === me.id) {
+                    MessageActions?.deleteMessage?.(channelId, messageId);
+                    return; // Cancel reaction and delete message instead
+                  }
+                }
+
+                // Fast reaction tweak
+                if (storage.phoenixMode && storage.fastActions && typeof args[3] === "boolean") {
+                  args[3] = false;
+                }
+                return orig(...args);
               })
             );
           }
 
-          // 2. Fast Send & Reactions
+          // 3. Fast Send
           if (MessageActions) {
             patches.push(
               before("sendMessage", MessageActions, (args) => {
@@ -155,16 +161,7 @@
             );
           }
 
-          if (ReactionActions?.addReaction) {
-            patches.push(
-              before("addReaction", ReactionActions, (args) => {
-                if (!storage.phoenixMode || !storage.fastActions) return;
-                if (typeof args[3] === "boolean") args[3] = false;
-              })
-            );
-          }
-
-          // 3. Block Typing & Analytics
+          // 4. Block Typing & Analytics
           if (TypingActions?.startTyping) {
             patches.push(
               instead("startTyping", TypingActions, (args, orig) => {
@@ -198,4 +195,3 @@
     }
   };
 })();
-              
