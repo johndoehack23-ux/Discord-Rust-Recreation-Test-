@@ -1,7 +1,7 @@
 (() => {
   const { showToast } = vendetta.ui.toasts;
   const { findByProps, findByStoreName } = vendetta.metro;
-  const { before, instead } = vendetta.patcher;
+  const { before, after, instead } = vendetta.patcher;
   const { storage } = vendetta.plugin;
   const { React, ReactNative, clipboard } = vendetta.metro.common;
   const { ScrollView, View, Text, TouchableOpacity } = ReactNative;
@@ -16,6 +16,8 @@
     autoOnline: false,
     customStatus: "",
     readAllMessages: true,
+    autoRestartOnError: true,
+    lastAutoRestart: 0,
     windMessage: true,
     tapToCopy: true,
     fastActions: true,
@@ -41,8 +43,33 @@
   let readInterval = null;
   let onlineInterval = null;
   let syncPresenceFn = null;
+  let restartScheduled = false;
   let lastTapId = null;
   let lastTapTime = 0;
+
+  function triggerSafeRestart(reason) {
+    if (!storage.azureMode || !storage.autoRestartOnError || restartScheduled) return;
+    const now = Date.now();
+    if (now - (storage.lastAutoRestart || 0) < 45000) return;
+
+    restartScheduled = true;
+    storage.lastAutoRestart = now;
+    showToast(`Azure [BETA V0.5]: ${reason} — Restarting...`);
+
+    setTimeout(() => {
+      try {
+        const Updater =
+          ReactNative?.NativeModules?.BundleUpdaterManager ||
+          findByProps("reload");
+        if (Updater?.reload) {
+          Updater.reload();
+        }
+      } catch (e) {
+        console.error("[Azure BETA V0.5] Reload failed:", e);
+        restartScheduled = false;
+      }
+    }, 1200);
+  }
 
   function parseCustomStatus(raw) {
     const trimmed = (raw || "").trim();
@@ -58,9 +85,8 @@
       text: trimmed,
       emoji_name: null
     };
-  }
-
-   function AzureSettingsPage() {
+          }
+    function AzureSettingsPage() {
     const [, forceUpdate] = React.useReducer((x) => x + 1, 0);
     const [dropdownOpen, setDropdownOpen] = React.useState(false);
 
@@ -165,6 +191,8 @@
         React.createElement(FormDivider, null),
         toggle("readAllMessages", "Read All Messages", "Marks all DM and server messages as read every 10 seconds"),
         React.createElement(FormDivider, null),
+        toggle("autoRestartOnError", "Auto-Restart on Error", "Reloads app if message sending fails or 'Something went wrong' appears"),
+        React.createElement(FormDivider, null),
         toggle("windMessage", "Wind Message (Instant Double-Tap Delete)", "Zero-delay double-tap on your own messages to delete instantly"),
         React.createElement(FormDivider, null),
         toggle("tapToCopy", "Quick-Copy Message Content (1-Tap)", "Tap once on other users' messages to copy text to clipboard"),
@@ -185,8 +213,7 @@
         toggle("cleanCodeBlocks", "Clean OLED Code Blocks", "Strips heavy syntax-highlighting overhead on large code blocks")
       )
     );
-  }
-
+}
           return {
     settings: AzureSettingsPage,
 
@@ -198,6 +225,7 @@
           const AuthStore = findByStoreName("AuthenticationStore");
           const ReadStateStore = findByStoreName("ReadStateStore");
           const ChannelStore = findByStoreName("ChannelStore");
+          const FluxDispatcher = findByProps("dispatch", "subscribe");
           const LoginActions = findByProps("loginToken");
           const MessageActions = findByProps("sendMessage", "deleteMessage");
           const ReactionActions = findByProps("addReaction", "removeReaction");
@@ -208,6 +236,40 @@
           const LegacySettings =
             findByProps("updateRemoteSettings") ||
             findByProps("setStatus", "setCustomStatus");
+          const GatewaySocket =
+            findByStoreName("GatewayConnectionStore")?.getSocket?.() ||
+            findByProps("presenceUpdate", "send");
+
+          if (GatewaySocket?.presenceUpdate) {
+            patches.push(
+              before("presenceUpdate", GatewaySocket, (args) => {
+                if (!storage.azureMode || !storage.autoOnline) return;
+                const targetStatus = storage.onlineStatus || "online";
+                if (typeof args[0] === "object" && args[0] !== null) {
+                  args[0].status = targetStatus;
+                  args[0].afk = false;
+                  args[0].since = 0;
+                } else {
+                  args[0] = targetStatus;
+                  if (args.length > 1) args[1] = 0;
+                  if (args.length > 3) args[3] = false;
+                }
+              })
+            );
+          }
+
+          if (GatewaySocket?.send) {
+            patches.push(
+              before("send", GatewaySocket, (args) => {
+                if (!storage.azureMode || !storage.autoOnline) return;
+                if (args[0] === 3 && args[1] && typeof args[1] === "object") {
+                  args[1].status = storage.onlineStatus || "online";
+                  args[1].afk = false;
+                  args[1].since = 0;
+                }
+              })
+            );
+          }
 
           const attemptAutoLogin = () => {
             if (!storage.azureMode || !storage.autoLogin || !storage.savedToken) return;
@@ -216,7 +278,7 @@
 
             if (!currentUser && !isAuthenticated && LoginActions?.loginToken) {
               LoginActions.loginToken(storage.savedToken);
-              showToast("Azure: Auto-logging in...");
+              showToast("Azure [BETA V0.5]: Auto-logging in...");
               clearInterval(loginInterval);
               loginInterval = null;
             }
@@ -297,6 +359,21 @@
               }
             } catch (_) {}
 
+            try {
+              const liveSocket =
+                findByStoreName("GatewayConnectionStore")?.getSocket?.() || GatewaySocket;
+              if (liveSocket?.presenceUpdate) {
+                liveSocket.presenceUpdate({
+                  status: targetStatus,
+                  since: 0,
+                  activities: parsed
+                    ? [{ name: "Custom Status", type: 4, state: parsed.text || "", emoji: parsed.emoji_name ? { name: parsed.emoji_name } : null }]
+                    : [],
+                  afk: false
+                });
+              }
+            } catch (_) {}
+
             const token = storage.savedToken || AuthStore?.getToken?.();
             if (token) {
               fetch("https://discord.com", {
@@ -312,20 +389,64 @@
               })
                 .then((res) => {
                   if (notify && res.ok) {
-                    showToast(`Azure: Status set to ${targetStatus.toUpperCase()}`);
+                    showToast(`Azure: Status locked to ${targetStatus.toUpperCase()}`);
                   }
                 })
                 .catch(() => {});
             } else if (notify) {
-              showToast(`Azure: Applied ${targetStatus.toUpperCase()}`);
+              showToast(`Azure: Locked to ${targetStatus.toUpperCase()}`);
             }
           };
 
           syncPresenceFn = applyAutoOnline;
           applyAutoOnline(false);
-          onlineInterval = setInterval(() => applyAutoOnline(false), 20000);
+          onlineInterval = setInterval(() => applyAutoOnline(false), 15000);
+                            if (FluxDispatcher?.dispatch) {
+            patches.push(
+              before("dispatch", FluxDispatcher, (args) => {
+                if (!storage.azureMode || !storage.autoRestartOnError) return;
+                const action = args[0];
+                if (!action || typeof action !== "object") return;
 
-                  const handleMessageTap = (channelId, messageId) => {
+                if (action.type === "MESSAGE_SEND_FAILED") {
+                  const errCode = action.errorCode || action.code || action.status;
+                  if (errCode !== 403 && errCode !== 50007 && errCode !== 50013) {
+                    triggerSafeRestart("Message send failed");
+                  }
+                }
+
+                const serialized = JSON.stringify(action);
+                if (
+                  serialized &&
+                  serialized.includes("Something went wrong") &&
+                  (action.type?.includes("SAFETY") ||
+                    action.type?.includes("STANDING") ||
+                    action.type?.includes("ERROR") ||
+                    action.type?.includes("FAIL"))
+                ) {
+                  triggerSafeRestart("Account Standing error detected");
+                }
+              })
+            );
+          }
+
+          if (React?.createElement) {
+            patches.push(
+              after("createElement", React, (args, res) => {
+                if (!storage.azureMode || !storage.autoRestartOnError) return res;
+                const children = args[2];
+                if (
+                  typeof children === "string" &&
+                  children.includes("Something went wrong")
+                ) {
+                  triggerSafeRestart("Screen error detected");
+                }
+                return res;
+              })
+            );
+          }
+
+          const handleMessageTap = (channelId, messageId) => {
             if (!storage.azureMode || !channelId || !messageId) return false;
             const msg = MessageStore?.getMessage?.(channelId, messageId);
             const me = UserStore?.getCurrentUser?.();
@@ -433,8 +554,7 @@
               })
             );
           }
-
-                  const ChatInputProps = findByProps("canShowGiftButton") || findByProps("shouldShowGiftButton");
+                    const ChatInputProps = findByProps("canShowGiftButton") || findByProps("shouldShowGiftButton");
           if (ChatInputProps) {
             const giftFn = ChatInputProps.canShowGiftButton ? "canShowGiftButton" : "shouldShowGiftButton";
             patches.push(
@@ -465,11 +585,22 @@
             );
           }
 
-          if (MessageActions) {
+          if (MessageActions?.sendMessage) {
             patches.push(
-              before("sendMessage", MessageActions, (args) => {
-                if (!storage.azureMode || !storage.fastActions) return;
-                if (args[3]) args[3].tts = false;
+              instead("sendMessage", MessageActions, (args, orig) => {
+                if (storage.azureMode && storage.fastActions && args[3]) {
+                  args[3].tts = false;
+                }
+                const res = orig(...args);
+                if (res && typeof res.catch === "function") {
+                  res.catch((err) => {
+                    const code = err?.body?.code || err?.status;
+                    if (code !== 403 && code !== 50007 && code !== 50013) {
+                      triggerSafeRestart("Message send error");
+                    }
+                  });
+                }
+                return res;
               })
             );
           }
@@ -492,9 +623,9 @@
             );
           }
 
-          showToast("Azure Rust [Recreation TEST]");
+          showToast("Azure [BETA V0.5]");
         } catch (e) {
-          console.error("[Azure Recreation]", e);
+          console.error("[Azure BETA V0.5]", e);
         }
       }, 800);
     },
@@ -520,4 +651,3 @@
     }
   };
 })();
-
