@@ -3,91 +3,127 @@
   const { findByProps, findByStoreName } = vendetta.metro;
   const { before, instead } = vendetta.patcher;
   const { storage } = vendetta.plugin;
-  const { React } = vendetta.metro.common;
+  const { React, ReactNative, clipboard } = vendetta.metro.common;
   const { Forms } = vendetta.ui.components;
-  const { FormSection, FormSwitchRow, FormDivider, FormRow, FormText } = Forms;
+  const { FormSection, FormSwitchRow, FormDivider, FormRow, FormText, FormInput } = Forms;
 
-  storage.phoenixMode ??= true;
-  storage.fastActions ??= true;
-  storage.blockTelemetry ??= true;
-  storage.windMessage ??= true;
+  const DEFAULTS = {
+    azureMode: true,
+    autoLogin: false,
+    savedToken: "",
+    windMessage: true,
+    tapToCopy: true,
+    fastActions: true,
+    blockTelemetry: true,
+    hideGiftButton: true,
+    hideActiveNow: false,
+    noBurstAnimations: true,
+    cleanCodeBlocks: false
+  };
+
+  for (const [k, v] of Object.entries(DEFAULTS)) {
+    storage[k] ??= v;
+  }
 
   const patches = [];
+  let loginInterval = null;
+  let isLoggingIn = false;
+  let lastTapId = null;
+  let lastTapTime = 0;
 
-  function PhoenixSettingsPage() {
+  function AzureSettingsPage() {
     const [, forceUpdate] = React.useReducer((x) => x + 1, 0);
+
+    const toggle = (key, label, subLabel) =>
+      React.createElement(FormSwitchRow, {
+        label,
+        subLabel,
+        value: storage[key],
+        onValueChange: (v) => {
+          storage[key] = v;
+          forceUpdate();
+        }
+      });
 
     return React.createElement(
       React.Fragment,
       null,
       React.createElement(
         FormSection,
-        { title: "Discord Phoenix [Recreation]" },
-        React.createElement(FormSwitchRow, {
-          label: "Phoenix Core Mode",
-          subLabel: "Master toggle for all Phoenix features",
-          value: storage.phoenixMode,
-          onValueChange: (v) => {
-            storage.phoenixMode = v;
-            forceUpdate();
-          }
-        }),
+        { title: "Azure Core & Gestures" },
+        toggle("azureMode", "Azure Core Mode", "Master toggle for all Azure features"),
         React.createElement(FormDivider, null),
-        React.createElement(FormSwitchRow, {
-          label: "Wind Message (Double-Tap Delete)",
-          subLabel: "Replaces double-tap react on your own messages with instant delete",
-          value: storage.windMessage,
-          onValueChange: (v) => {
-            storage.windMessage = v;
-            forceUpdate();
-          }
-        }),
+        toggle("windMessage", "Wind Message (Instant Double-Tap Delete)", "Zero-delay double-tap on your own messages to delete instantly"),
         React.createElement(FormDivider, null),
-        React.createElement(FormSwitchRow, {
-          label: "Fast Send, Edit & Reactions",
-          subLabel: "Skips burst reaction checks and extra send overhead",
-          value: storage.fastActions,
-          onValueChange: (v) => {
-            storage.fastActions = v;
-            forceUpdate();
-          }
-        }),
+        toggle("tapToCopy", "Quick-Copy Message Content (1-Tap)", "Tap once on other users' messages to copy text to clipboard"),
         React.createElement(FormDivider, null),
-        React.createElement(FormSwitchRow, {
-          label: "Silent Typing & No Analytics",
-          subLabel: "Blocks background telemetry and typing packets",
-          value: storage.blockTelemetry,
-          onValueChange: (v) => {
-            storage.blockTelemetry = v;
-            forceUpdate();
-          }
-        })
+        toggle("fastActions", "Fast Send, Edit & Reactions", "Skips extra send overhead and reaction delays"),
+        React.createElement(FormDivider, null),
+        toggle("blockTelemetry", "Silent Typing & No Analytics", "Blocks background telemetry and typing packets")
       ),
       React.createElement(
         FormSection,
-        { title: "Info" },
-        React.createElement(FormRow, {
-          label: "Author",
-          trailing: () => React.createElement(FormText, null, "N...")
-        })
-      )
-    );
-  }
+        { title: "Visual & UI Declutter" },
+        toggle("hideGiftButton", "Hide Nitro Gift & Boost Buttons", "Removes the Gift box icon next to the chat bar"),
+        React.createElement(FormDivider, null),
+        toggle("hideActiveNow", "Hide Active Now / Friend Activity", "Removes top activity cards in your DMs list"),
+        React.createElement(FormDivider, null),
+        toggle("noBurstAnimations", "No Super-Reaction / Burst Effects", "Disables laggy screen-shake and burst emoji animations"),
+        React.createElement(FormDivider, null),
+        toggle("cleanCodeBlocks", "Clean OLED Code Blocks", "Strips heavy syntax-highlighting overhead on large code blocks")
+      ),
+          const handleMessageTap = (channelId, messageId) => {
+            if (!storage.azureMode || !channelId || !messageId) return false;
+            const msg = MessageStore?.getMessage?.(channelId, messageId);
+            const me = UserStore?.getCurrentUser?.();
+            if (!msg || !me) return false;
 
-  return {
-    settings: PhoenixSettingsPage,
+            const isOwnMessage = msg.author?.id === me.id;
+            const now = Date.now();
 
-    onLoad() {
-      setTimeout(() => {
-        try {
-          const MessageActions = findByProps("sendMessage", "deleteMessage");
-          const ReactionActions = findByProps("addReaction", "removeReaction");
-          const TypingActions = findByProps("startTyping");
-          const Analytics = findByProps("track", "AnalyticEventConfigs");
-          const UserStore = findByStoreName("UserStore");
-          const MessageStore = findByStoreName("MessageStore");
+            if (isOwnMessage && storage.windMessage) {
+              if (lastTapId === messageId && now - lastTapTime <= 450) {
+                lastTapId = null;
+                lastTapTime = 0;
+                MessageActions?.deleteMessage?.(channelId, messageId);
+                return true;
+              }
+              lastTapId = messageId;
+              lastTapTime = now;
+              return false;
+            }
 
-          // 1. Intercept Discord's native Double-Tap-to-React handler
+            if (!isOwnMessage && storage.tapToCopy && msg.content) {
+              clipboard?.setString?.(msg.content);
+              showToast("Copied message");
+              return true;
+            }
+
+            return false;
+          };
+
+          const NativeChat =
+            ReactNative?.NativeModules?.DCDChatManager ||
+            findByProps("onTapMessage") ||
+            findByProps("handleTapMessage");
+
+          const tapFn = NativeChat?.onTapMessage
+            ? "onTapMessage"
+            : NativeChat?.handleTapMessage
+            ? "handleTapMessage"
+            : null;
+
+          if (NativeChat && tapFn) {
+            patches.push(
+              before(tapFn, NativeChat, (args) => {
+                const ev = args[0]?.nativeEvent || args[0];
+                const chId = ev?.channelId || ev?.message?.channel_id;
+                const msgId = ev?.messageId || ev?.message?.id;
+                handleMessageTap(chId, msgId);
+              })
+            );
+          }
+
           const DoubleTapModule =
             findByProps("onDoubleTapMessage") ||
             findByProps("handleDoubleTapMessage");
@@ -101,18 +137,15 @@
           if (DoubleTapModule && dtMethod) {
             patches.push(
               instead(dtMethod, DoubleTapModule, (args, orig) => {
-                if (storage.phoenixMode && storage.windMessage) {
+                if (storage.azureMode && storage.windMessage) {
                   const ev = args[0]?.nativeEvent || args[0];
-                  const channelId = ev?.channelId || ev?.message?.channel_id;
-                  const messageId = ev?.messageId || ev?.message?.id;
-
-                  if (channelId && messageId) {
-                    const msg = MessageStore?.getMessage?.(channelId, messageId);
-                    const me = UserStore?.getCurrentUser?.();
-                    if (msg && me && msg.author?.id === me.id) {
-                      MessageActions?.deleteMessage?.(channelId, messageId);
-                      return; // Block the double-tap reaction!
-                    }
+                  const chId = ev?.channelId || ev?.message?.channel_id;
+                  const msgId = ev?.messageId || ev?.message?.id;
+                  const msg = MessageStore?.getMessage?.(chId, msgId);
+                  const me = UserStore?.getCurrentUser?.();
+                  if (msg && me && msg.author?.id === me.id) {
+                    MessageActions?.deleteMessage?.(chId, msgId);
+                    return;
                   }
                 }
                 return orig(...args);
@@ -120,11 +153,9 @@
             );
           }
 
-          // 2. Backup Interceptor: Catch double-tap reactions directly inside addReaction
           if (ReactionActions?.addReaction) {
             patches.push(
               instead("addReaction", ReactionActions, (args, orig) => {
-                // args: [channelId, messageId, emoji, burst, options/location]
                 const channelId = args[0];
                 const messageId = args[1];
                 const extra = args[4] || args[3];
@@ -133,17 +164,16 @@
                   extra?.location === "Message Double Tap" ||
                   (typeof extra === "string" && extra.toLowerCase().includes("double"));
 
-                if (storage.phoenixMode && storage.windMessage && isDoubleTap) {
+                if (storage.azureMode && storage.windMessage && isDoubleTap) {
                   const msg = MessageStore?.getMessage?.(channelId, messageId);
                   const me = UserStore?.getCurrentUser?.();
                   if (msg && me && msg.author?.id === me.id) {
                     MessageActions?.deleteMessage?.(channelId, messageId);
-                    return; // Cancel reaction and delete message instead
+                    return;
                   }
                 }
 
-                // Fast reaction tweak
-                if (storage.phoenixMode && storage.fastActions && typeof args[3] === "boolean") {
+                if (storage.azureMode && (storage.fastActions || storage.noBurstAnimations) && typeof args[3] === "boolean") {
                   args[3] = false;
                 }
                 return orig(...args);
@@ -151,21 +181,50 @@
             );
           }
 
-          // 3. Fast Send
+          const ChatInputProps = findByProps("canShowGiftButton") || findByProps("shouldShowGiftButton");
+          if (ChatInputProps) {
+            const giftFn = ChatInputProps.canShowGiftButton ? "canShowGiftButton" : "shouldShowGiftButton";
+            patches.push(
+              instead(giftFn, ChatInputProps, (args, orig) => {
+                if (storage.azureMode && storage.hideGiftButton) return false;
+                return orig(...args);
+              })
+            );
+          }
+
+          const NowPlayingStore = findByStoreName("NowPlayingStore") || findByProps("getNowPlayingCards");
+          if (NowPlayingStore?.getNowPlayingCards) {
+            patches.push(
+              instead("getNowPlayingCards", NowPlayingStore, (args, orig) => {
+                if (storage.azureMode && storage.hideActiveNow) return [];
+                return orig(...args);
+              })
+            );
+          }
+
+          const SyntaxHighlighter = findByProps("highlight", "getLanguage");
+          if (SyntaxHighlighter?.highlight) {
+            patches.push(
+              instead("highlight", SyntaxHighlighter, (args, orig) => {
+                if (storage.azureMode && storage.cleanCodeBlocks) return null;
+                return orig(...args);
+              })
+            );
+          }
+
           if (MessageActions) {
             patches.push(
               before("sendMessage", MessageActions, (args) => {
-                if (!storage.phoenixMode || !storage.fastActions) return;
+                if (!storage.azureMode || !storage.fastActions) return;
                 if (args[3]) args[3].tts = false;
               })
             );
           }
 
-          // 4. Block Typing & Analytics
           if (TypingActions?.startTyping) {
             patches.push(
               instead("startTyping", TypingActions, (args, orig) => {
-                if (storage.phoenixMode && storage.blockTelemetry) return;
+                if (storage.azureMode && storage.blockTelemetry) return;
                 return orig(...args);
               })
             );
@@ -174,20 +233,24 @@
           if (Analytics?.track) {
             patches.push(
               instead("track", Analytics, (args, orig) => {
-                if (storage.phoenixMode && storage.blockTelemetry) return;
+                if (storage.azureMode && storage.blockTelemetry) return;
                 return orig(...args);
               })
             );
           }
 
-          showToast("Phoenix Rust [Recreation TEST]");
+          showToast("Azure Rust [Recreation TEST]");
         } catch (e) {
-          console.error("[Phoenix Recreation]", e);
+          console.error("[Azure Recreation]", e);
         }
       }, 800);
     },
 
     onUnload() {
+      if (loginInterval) {
+        clearInterval(loginInterval);
+        loginInterval = null;
+      }
       for (const unpatch of patches) {
         if (typeof unpatch === "function") unpatch();
       }
@@ -195,3 +258,4 @@
     }
   };
 })();
+              
