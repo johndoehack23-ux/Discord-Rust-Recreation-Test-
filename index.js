@@ -1,18 +1,20 @@
 (() => {
   const { showToast } = vendetta.ui.toasts;
-  const { findByProps, findByName } = vendetta.metro;
-  const { before, after, instead } = vendetta.patcher;
+  const { findByProps, findByStoreName } = vendetta.metro;
+  const { before, instead } = vendetta.patcher;
   const { storage } = vendetta.plugin;
-  const { React, ReactNative } = vendetta.metro.common;
+  const { React } = vendetta.metro.common;
   const { Forms } = vendetta.ui.components;
   const { FormSection, FormSwitchRow, FormDivider, FormRow, FormText } = Forms;
 
   storage.phoenixMode ??= true;
-  storage.squareNavAvatar ??= true;
   storage.fastActions ??= true;
   storage.blockTelemetry ??= true;
+  storage.windMessage ??= true;
 
   const patches = [];
+  let lastTapId = null;
+  let lastTapTime = 0;
 
   function PhoenixSettingsPage() {
     const [, forceUpdate] = React.useReducer((x) => x + 1, 0);
@@ -25,7 +27,7 @@
         { title: "Discord Phoenix [Recreation]" },
         React.createElement(FormSwitchRow, {
           label: "Phoenix Core Mode",
-          subLabel: "Master toggle for Phoenix visual and speed tweaks",
+          subLabel: "Master toggle for all Phoenix features",
           value: storage.phoenixMode,
           onValueChange: (v) => {
             storage.phoenixMode = v;
@@ -35,12 +37,13 @@
         }),
         React.createElement(FormDivider, null),
         React.createElement(FormSwitchRow, {
-          label: "Square Bottom-Bar Profile Icon",
-          subLabel: "Makes only your bottom navigation PFP square (keeps chat PFPs round)",
-          value: storage.squareNavAvatar,
+          label: "Wind Message (Double-Tap Delete)",
+          subLabel: "Double-tap any of your own messages to instantly delete it",
+          value: storage.windMessage,
           onValueChange: (v) => {
-            storage.squareNavAvatar = v;
+            storage.windMessage = v;
             forceUpdate();
+            showToast(v ? "Wind Message ON" : "Wind Message OFF");
           }
         }),
         React.createElement(FormDivider, null),
@@ -81,47 +84,47 @@
     onLoad() {
       setTimeout(() => {
         try {
-          const MessageActions = findByProps("sendMessage", "editMessage");
+          const MessageActions = findByProps("sendMessage", "deleteMessage");
           const ReactionActions = findByProps("addReaction", "removeReaction");
           const TypingActions = findByProps("startTyping");
           const Analytics = findByProps("track", "AnalyticEventConfigs");
-          const TabBarAvatar =
-            findByName("UserAvatarTabIcon", false) ||
-            findByName("SelfAvatar", false) ||
-            findByProps("UserAvatarTabIcon");
+          const UserStore = findByStoreName("UserStore");
+          const ChatManager =
+            findByProps("handleTapMessage") ||
+            findByProps("onTapMessage") ||
+            findByProps("handlePressMessage");
 
-          // 1. Target ONLY the bottom navigation bar self-avatar
-          if (TabBarAvatar?.default) {
+          // 1. Wind Message: Double-tap your own message to delete instantly
+          const tapMethod = ChatManager?.handleTapMessage
+            ? "handleTapMessage"
+            : ChatManager?.onTapMessage
+            ? "onTapMessage"
+            : ChatManager?.handlePressMessage
+            ? "handlePressMessage"
+            : null;
+
+          if (ChatManager && tapMethod && MessageActions?.deleteMessage) {
             patches.push(
-              after("default", TabBarAvatar, (_, res) => {
-                if (!storage.phoenixMode || !storage.squareNavAvatar) return res;
-                if (res?.props) {
-                  res.props.style = [res.props.style, { borderRadius: 2, overflow: "hidden" }];
+              instead(tapMethod, ChatManager, (args, orig) => {
+                if (storage.phoenixMode && storage.windMessage) {
+                  const event = args[0]?.nativeEvent || args[0];
+                  const msg = event?.message || args[0]?.message || args[1];
+                  const currentUser = UserStore?.getCurrentUser?.();
+
+                  if (msg?.id && msg?.channel_id && currentUser?.id === msg?.author?.id) {
+                    const now = Date.now();
+                    if (lastTapId === msg.id && now - lastTapTime < 350) {
+                      lastTapId = null;
+                      lastTapTime = 0;
+                      MessageActions.deleteMessage(msg.channel_id, msg.id);
+                      showToast("💨 Wind deleted");
+                      return;
+                    }
+                    lastTapId = msg.id;
+                    lastTapTime = now;
+                  }
                 }
-                return res;
-              })
-            );
-          }
-
-          // Fallback matcher specifically for the small 22px-28px bottom bar avatar image
-          if (ReactNative?.Image?.render) {
-            patches.push(
-              before("render", ReactNative.Image, (args) => {
-                if (!storage.phoenixMode || !storage.squareNavAvatar) return;
-                const props = args[0];
-                const uri = props?.source?.uri || "";
-                if (!uri.includes("/avatars/")) return;
-
-                const flat = Array.isArray(props.style)
-                  ? Object.assign({}, ...props.style)
-                  : { ...(props.style || {}) };
-
-                const w = flat.width;
-                const h = flat.height;
-                // Only match the tiny bottom-bar tab icon size (20px to 28px), NOT chat PFPs (36px-40px+)
-                if (typeof w === "number" && w >= 20 && w <= 28 && w === h) {
-                  props.style = [props.style, { borderRadius: 2 }];
-                }
+                return orig(...args);
               })
             );
           }
@@ -164,7 +167,7 @@
             );
           }
 
-          showToast("Phoenix Bottom-Bar Square Active");
+          showToast("Phoenix + Wind Message Ready!");
         } catch (e) {
           console.error("[Phoenix Recreation]", e);
         }
@@ -179,4 +182,4 @@
     }
   };
 })();
-  
+        
