@@ -4,6 +4,7 @@
   const { before, instead } = vendetta.patcher;
   const { storage } = vendetta.plugin;
   const { React, ReactNative, clipboard } = vendetta.metro.common;
+  const { ScrollView } = ReactNative;
   const { Forms } = vendetta.ui.components;
   const { FormSection, FormSwitchRow, FormDivider, FormInput } = Forms;
 
@@ -11,6 +12,9 @@
     azureMode: true,
     autoLogin: false,
     savedToken: "",
+    autoOnline: false,
+    customStatus: "",
+    readAllMessages: true,
     windMessage: true,
     tapToCopy: true,
     fastActions: true,
@@ -27,10 +31,27 @@
 
   const patches = [];
   let loginInterval = null;
+  let readInterval = null;
+  let onlineInterval = null;
   let lastTapId = null;
   let lastTapTime = 0;
 
-  function AzureSettingsPage() {
+  function parseCustomStatus(raw) {
+    const trimmed = (raw || "").trim();
+    if (!trimmed) return null;
+    const match = trimmed.match(/^(\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic})*)\s+(.*)$/u);
+    if (match) {
+      return {
+        text: match[2].trim(),
+        emoji_name: match[1]
+      };
+    }
+    return {
+      text: trimmed,
+      emoji_name: null
+    };
+  }
+    function AzureSettingsPage() {
     const [, forceUpdate] = React.useReducer((x) => x + 1, 0);
 
     const toggle = (key, label, subLabel) =>
@@ -45,11 +66,11 @@
       });
 
     return React.createElement(
-      React.Fragment,
-      null,
+      ScrollView,
+      { style: { flex: 1 }, contentContainerStyle: { paddingBottom: 40 } },
       React.createElement(
         FormSection,
-        { title: "Auto-Login" },
+        { title: "Auto-Login & Presence" },
         toggle("autoLogin", "Enable Auto-Login", "Automatically logs into your saved token if logged out"),
         React.createElement(FormDivider, null),
         React.createElement(FormInput, {
@@ -61,12 +82,26 @@
             storage.savedToken = v.trim();
             forceUpdate();
           }
+        }),
+        React.createElement(FormDivider, null),
+        toggle("autoOnline", "Auto-Online", "Keeps your account online 24/7 with your custom status"),
+        React.createElement(FormDivider, null),
+        React.createElement(FormInput, {
+          title: "Status",
+          placeholder: "e.g. Hi or 🥷 ninja",
+          value: storage.customStatus,
+          onChange: (v) => {
+            storage.customStatus = v;
+            forceUpdate();
+          }
         })
       ),
       React.createElement(
         FormSection,
         { title: "Azure Core & Gestures" },
         toggle("azureMode", "Azure Core Mode", "Master toggle for all Azure features"),
+        React.createElement(FormDivider, null),
+        toggle("readAllMessages", "Read All Messages", "Marks all DM and server messages as read every 10 seconds"),
         React.createElement(FormDivider, null),
         toggle("windMessage", "Wind Message (Instant Double-Tap Delete)", "Zero-delay double-tap on your own messages to delete instantly"),
         React.createElement(FormDivider, null),
@@ -88,9 +123,8 @@
         toggle("cleanCodeBlocks", "Clean OLED Code Blocks", "Strips heavy syntax-highlighting overhead on large code blocks")
       )
     );
-  }
-
-  return {
+    }
+              return {
     settings: AzureSettingsPage,
 
     onLoad() {
@@ -99,11 +133,17 @@
           const MessageStore = findByStoreName("MessageStore");
           const UserStore = findByStoreName("UserStore");
           const AuthStore = findByStoreName("AuthenticationStore");
+          const ReadStateStore = findByStoreName("ReadStateStore");
+          const ChannelStore = findByStoreName("ChannelStore");
           const LoginActions = findByProps("loginToken");
           const MessageActions = findByProps("sendMessage", "deleteMessage");
           const ReactionActions = findByProps("addReaction", "removeReaction");
           const TypingActions = findByProps("startTyping");
           const Analytics = findByProps("track", "AnalyticEventConfigs");
+          const AckModule = findByProps("ack", "bulkAck");
+          const UserSettingsUpdater =
+            findByProps("updateRemoteSettings") ||
+            findByProps("setStatus", "setCustomStatus");
 
           const attemptAutoLogin = () => {
             if (!storage.azureMode || !storage.autoLogin || !storage.savedToken) return;
@@ -121,7 +161,76 @@
           attemptAutoLogin();
           loginInterval = setInterval(attemptAutoLogin, 2500);
 
-          const handleMessageTap = (channelId, messageId) => {
+          const markAllAsRead = () => {
+            if (!storage.azureMode || !storage.readAllMessages) return;
+            if (!UserStore?.getCurrentUser?.()) return;
+
+            const unreadStates = ReadStateStore?.getAllReadStates?.() || [];
+            const toAck = [];
+
+            for (const state of unreadStates) {
+              if (!state?.channelId) continue;
+              const hasUnread =
+                ReadStateStore?.hasUnread?.(state.channelId) ||
+                (state.mentionCount && state.mentionCount > 0);
+              if (hasUnread) {
+                const lastMsgId =
+                  state.lastMessageId ||
+                  MessageStore?.getLastMessageId?.(state.channelId) ||
+                  ChannelStore?.getChannel?.(state.channelId)?.lastMessageId;
+                if (lastMsgId) {
+                  toAck.push({ channelId: state.channelId, messageId: lastMsgId });
+                }
+              }
+            }
+
+            if (toAck.length > 0) {
+              if (AckModule?.bulkAck) {
+                AckModule.bulkAck(toAck);
+              } else if (AckModule?.ack) {
+                for (const item of toAck) {
+                  AckModule.ack(item.channelId);
+                }
+              }
+            }
+          };
+
+          markAllAsRead();
+          readInterval = setInterval(markAllAsRead, 10000);
+
+          const applyAutoOnline = () => {
+            if (!storage.azureMode || !storage.autoOnline) return;
+            const parsed = parseCustomStatus(storage.customStatus);
+
+            if (UserSettingsUpdater?.updateRemoteSettings) {
+              UserSettingsUpdater.updateRemoteSettings({
+                status: "online",
+                customStatus: parsed
+              });
+            } else {
+              UserSettingsUpdater?.setStatus?.("online");
+              UserSettingsUpdater?.setCustomStatus?.(parsed);
+            }
+
+            const token = storage.savedToken || AuthStore?.getToken?.();
+            if (token) {
+              fetch("https://discord.com", {
+                method: "PATCH",
+                headers: {
+                  "Authorization": token,
+                  "Content-Type": "application/json"
+                },
+                body: JSON.stringify({
+                  status: "online",
+                  custom_status: parsed
+                })
+              }).catch(() => {});
+            }
+          };
+
+          applyAutoOnline();
+          onlineInterval = setInterval(applyAutoOnline, 30000);
+                          const handleMessageTap = (channelId, messageId) => {
             if (!storage.azureMode || !channelId || !messageId) return false;
             const msg = MessageStore?.getMessage?.(channelId, messageId);
             const me = UserStore?.getCurrentUser?.();
@@ -229,8 +338,7 @@
               })
             );
           }
-
-          const ChatInputProps = findByProps("canShowGiftButton") || findByProps("shouldShowGiftButton");
+                    const ChatInputProps = findByProps("canShowGiftButton") || findByProps("shouldShowGiftButton");
           if (ChatInputProps) {
             const giftFn = ChatInputProps.canShowGiftButton ? "canShowGiftButton" : "shouldShowGiftButton";
             patches.push(
@@ -300,6 +408,14 @@
         clearInterval(loginInterval);
         loginInterval = null;
       }
+      if (readInterval) {
+        clearInterval(readInterval);
+        readInterval = null;
+      }
+      if (onlineInterval) {
+        clearInterval(onlineInterval);
+        onlineInterval = null;
+      }
       for (const unpatch of patches) {
         if (typeof unpatch === "function") unpatch();
       }
@@ -307,4 +423,3 @@
     }
   };
 })();
-            
