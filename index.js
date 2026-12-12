@@ -63,8 +63,7 @@
           }
         })
       ),
-val) {
-        React.createElement(
+      React.createElement(
         FormSection,
         { title: "Azure Core & Gestures" },
         toggle("azureMode", "Azure Core Mode", "Master toggle for all Azure features"),
@@ -121,7 +120,8 @@ val) {
 
           attemptAutoLogin();
           loginInterval = setInterval(attemptAutoLogin, 2500);
-              const handleMessageTap = (channelId, messageId) => {
+
+          const handleMessageTap = (channelId, messageId) => {
             if (!storage.azureMode || !channelId || !messageId) return false;
             const msg = MessageStore?.getMessage?.(channelId, messageId);
             const me = UserStore?.getCurrentUser?.();
@@ -307,4 +307,4 @@ val) {
     }
   };
 })();
-                
+            
