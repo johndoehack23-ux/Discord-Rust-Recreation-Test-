@@ -3,12 +3,12 @@
   const { findByProps, findByName } = vendetta.metro;
   const { before, after, instead } = vendetta.patcher;
   const { storage } = vendetta.plugin;
-  const { React } = vendetta.metro.common;
+  const { React, ReactNative } = vendetta.metro.common;
   const { Forms } = vendetta.ui.components;
   const { FormSection, FormSwitchRow, FormDivider, FormRow, FormText } = Forms;
 
   storage.phoenixMode ??= true;
-  storage.squircleAvatars ??= true;
+  storage.squareNavAvatar ??= true;
   storage.fastActions ??= true;
   storage.blockTelemetry ??= true;
 
@@ -35,11 +35,11 @@
         }),
         React.createElement(FormDivider, null),
         React.createElement(FormSwitchRow, {
-          label: "Squircle Avatars & Icons",
-          subLabel: "Turns square main-screen PFPs into rounded Phoenix squircles",
-          value: storage.squircleAvatars,
+          label: "Square Bottom-Bar Profile Icon",
+          subLabel: "Makes only your bottom navigation PFP square (keeps chat PFPs round)",
+          value: storage.squareNavAvatar,
           onValueChange: (v) => {
-            storage.squircleAvatars = v;
+            storage.squareNavAvatar = v;
             forceUpdate();
           }
         }),
@@ -81,66 +81,52 @@
     onLoad() {
       setTimeout(() => {
         try {
-          const Navigation = findByProps("push", "pop", "replace");
-          const SettingsOverview = findByName("SettingsOverviewScreen", false) || findByProps("getSettingListItems");
           const MessageActions = findByProps("sendMessage", "editMessage");
           const ReactionActions = findByProps("addReaction", "removeReaction");
           const TypingActions = findByProps("startTyping");
           const Analytics = findByProps("track", "AnalyticEventConfigs");
-          const Avatar = findByName("Avatar", false) || findByProps("Avatar");
+          const TabBarAvatar =
+            findByName("UserAvatarTabIcon", false) ||
+            findByName("SelfAvatar", false) ||
+            findByProps("UserAvatarTabIcon");
 
-          // 1. Inject "Phoenix" row directly into Discord Settings (like Account Switcher)
-          if (vendetta.ui.settings?.registerSection) {
+          // 1. Target ONLY the bottom navigation bar self-avatar
+          if (TabBarAvatar?.default) {
             patches.push(
-              vendetta.ui.settings.registerSection({
-                name: "Revenge",
-                items: [
-                  {
-                    key: "PHOENIX_RECREATION_BTN",
-                    title: () => "Phoenix",
-                    icon: vendetta.ui.assets.getAssetIDByName("ic_fire_24px") || vendetta.ui.assets.getAssetIDByName("ic_settings_24px"),
-                    render: PhoenixSettingsPage
-                  }
-                ]
-              })
-            );
-          } else if (SettingsOverview?.default) {
-            // Fallback for Classic Revenge builds without registerSection
-            patches.push(
-              after("default", SettingsOverview, (_, res) => {
-                const sections = res?.props?.sections;
-                if (!Array.isArray(sections)) return res;
-
-                const revengeSection = sections.find((s) => s?.label === "Revenge" || s?.title === "Revenge");
-                if (revengeSection && Array.isArray(revengeSection.settings)) {
-                  if (!revengeSection.settings.includes("PHOENIX_CUSTOM")) {
-                    revengeSection.settings.push("PHOENIX_CUSTOM");
-                  }
+              after("default", TabBarAvatar, (_, res) => {
+                if (!storage.phoenixMode || !storage.squareNavAvatar) return res;
+                if (res?.props) {
+                  res.props.style = [res.props.style, { borderRadius: 2, overflow: "hidden" }];
                 }
                 return res;
               })
             );
           }
 
-          // 2. Squircle PFPs
-          if (Avatar?.default) {
+          // Fallback matcher specifically for the small 22px-28px bottom bar avatar image
+          if (ReactNative?.Image?.render) {
             patches.push(
-              after("default", Avatar, (_, res) => {
-                if (!storage.phoenixMode || !storage.squircleAvatars) return res;
-                if (res?.props?.style) {
-                  const flat = Array.isArray(res.props.style)
-                    ? Object.assign({}, ...res.props.style)
-                    : { ...res.props.style };
-                  if (!flat.borderRadius || flat.borderRadius < 10) {
-                    res.props.style = [res.props.style, { borderRadius: 12, overflow: "hidden" }];
-                  }
+              before("render", ReactNative.Image, (args) => {
+                if (!storage.phoenixMode || !storage.squareNavAvatar) return;
+                const props = args[0];
+                const uri = props?.source?.uri || "";
+                if (!uri.includes("/avatars/")) return;
+
+                const flat = Array.isArray(props.style)
+                  ? Object.assign({}, ...props.style)
+                  : { ...(props.style || {}) };
+
+                const w = flat.width;
+                const h = flat.height;
+                // Only match the tiny bottom-bar tab icon size (20px to 28px), NOT chat PFPs (36px-40px+)
+                if (typeof w === "number" && w >= 20 && w <= 28 && w === h) {
+                  props.style = [props.style, { borderRadius: 2 }];
                 }
-                return res;
               })
             );
           }
 
-          // 3. Fast Send & Reactions
+          // 2. Fast Send & Reactions
           if (MessageActions) {
             patches.push(
               before("sendMessage", MessageActions, (args) => {
@@ -159,7 +145,7 @@
             );
           }
 
-          // 4. Block Typing & Analytics
+          // 3. Block Typing & Analytics
           if (TypingActions?.startTyping) {
             patches.push(
               instead("startTyping", TypingActions, (args, orig) => {
@@ -178,11 +164,11 @@
             );
           }
 
-          showToast("Phoenix Ready!");
+          showToast("Phoenix Bottom-Bar Square Active");
         } catch (e) {
           console.error("[Phoenix Recreation]", e);
         }
-      }, 1000);
+      }, 800);
     },
 
     onUnload() {
@@ -193,3 +179,4 @@
     }
   };
 })();
+  
